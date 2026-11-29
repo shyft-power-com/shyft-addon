@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.405
+
+* **Fix: Link "Jetzt aktualisieren" im Update-Hinweis führte weiterhin auf eine 404-Seite.** Seit Home Assistant 2026.2 heißen Add-ons „Apps“, und die alten `/hassio/addon/...`-Seiten gibt es nicht mehr. Der Link zeigt jetzt auf die Detailseite der App unter `/config/app/<slug>/info`.
+
 ## 0.0.45.404
 
 * **Fix: Eingaben (z. B. Batterie-Kapazität und Mindest-Ladestand) gingen beim Speichern verloren, das Feld blieb rot.** Beim Öffnen und Anklicken von Feldern löst die Konfigurationsseite mehrere Speicherungen kurz hintereinander aus. Sie benutzten dieselbe Zwischendatei – eine Speicherung scheiterte dann mit „No such file or directory: config.json.tmp“ (HTTP-Fehler 500), ihr Wert wurde nicht abgelegt, und die Seite fiel auf den Standardwert zurück. Jetzt hat jede Speicherung ihre eigene Zwischendatei, und gleichzeitige Speicherungen laufen nacheinander ab, sodass keine ältere eine neuere überschreibt.

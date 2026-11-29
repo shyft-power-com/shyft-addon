@@ -1496,7 +1496,8 @@ async function renderUpdateBanner() {
     text.appendChild(document.createTextNode(`Es gibt eine neue Version von shyft-power (${status.latest}, installiert: ${status.installed || '?'}). `));
     if (status.slug) {
         const link = document.createElement('a');
-        link.href = `/hassio/addon/${status.slug}`;
+        // Seit HA 2026.2 heissen Add-ons "Apps"; die Detailseite liegt unter /config/app/<slug>/info (/hassio/addon/... gibt es nicht mehr).
+        link.href = `/config/app/${status.slug}/info`;
         link.target = '_blank';
         link.rel = 'noopener';
         link.textContent = 'Jetzt aktualisieren';
