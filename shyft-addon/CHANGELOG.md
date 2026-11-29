@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.419
+
+* **Fix: Link "Jetzt aktualisieren" im Update-Hinweis führte weiterhin auf eine 404-Seite.** Seit Home Assistant 2026.2 heißen Add-ons „Apps“, und die alten `/hassio/addon/...`-Seiten gibt es nicht mehr. Der Link zeigt jetzt auf die Detailseite der App unter `/config/app/<slug>/info`.
+
 ## 0.0.45.418
 
 * **Fossil-Kachel: Info-Text** – die Summenzeile „Strom“ (Wärmepumpe + Auto) heißt jetzt „Zusammen“, damit sie nicht mit dem Haushaltsstromverbrauch verwechselt wird.
