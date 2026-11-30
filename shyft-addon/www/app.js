@@ -1046,6 +1046,7 @@ async function saveConfigurationNow() {
         "actorMappings": actorValues,
         "integrationMappings": integrationValues,
         "actionTypeEnabled": actionTypeEnabled,
+        "quarterHourControl": configData["quarterHourControl"] || {},
         "controlVariant": controlVariant,
         "carChargeRecipe": carChargeRecipe,
         "hotWaterRecipe": hotWaterRecipe,
@@ -8435,6 +8436,26 @@ function controlCardSectionKey(card) {
     return card.sectionKey;
 }
 
+// Aktionstypen, die innerhalb der Stunde viertelstuendlich gesteuert werden koennen (siehe QUARTER_CONTROL_ACTION_NAMES in app.py): Auto laden
+// (guenstigste Viertelstunden zuerst), Warmwasser/Heizstab (Start um 15/30 Minuten verschieben) und Heizung (Sollwert-Wechsel bei Preissprung
+// innerhalb der Stunde). Standard: an.
+const QUARTER_CONTROL_CARD_KEYS = new Set(['car_charge_start', 'hot_water', 'heating_target_temp']);
+
+function buildQuarterControlSwitch(cardKey) {
+    const wrap = document.createElement('label');
+    wrap.className = 'shyftQuarterControl';
+    wrap.title = 'Innerhalb der Stunde viertelstündlich steuern (nutzt die Viertelstunden-Strompreise)';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = (configData['quarterHourControl'] || {})[cardKey] !== false;
+    input.addEventListener('change', () => {
+        configData['quarterHourControl'] = {...(configData['quarterHourControl'] || {}), [cardKey]: input.checked};
+        autoSave();
+    });
+    wrap.append(input, document.createTextNode(' ¼ h'));
+    return wrap;
+}
+
 function renderControlToggles() {
     const bar = document.getElementById('shyftControlToggles');
     if (!bar) return;
@@ -8446,6 +8467,10 @@ function renderControlToggles() {
         for (const card of cards) {
             const input = document.getElementById(card.key + ACTION_TOGGLE_POSTFIX);
             if (input) input.checked = enabled[card.key] !== false;
+        }
+        for (const cb of bar.querySelectorAll('.shyftQuarterControl input')) {
+            const key = cb.closest('.shyftControlToggle')?.querySelector('.toggleSwitch input')?.id?.slice(0, -ACTION_TOGGLE_POSTFIX.length);
+            if (key) cb.checked = (configData['quarterHourControl'] || {})[key] !== false;
         }
         return;
     }
@@ -8462,6 +8487,7 @@ function renderControlToggles() {
         label.className = 'shyftControlToggleLabel';
         label.textContent = card.label;
         item.append(icon, label, buildToggleSwitch(card.key + ACTION_TOGGLE_POSTFIX, enabled[card.key] !== false));
+        if (QUARTER_CONTROL_CARD_KEYS.has(card.key)) item.appendChild(buildQuarterControlSwitch(card.key));
         bar.appendChild(item);
     }
 }
