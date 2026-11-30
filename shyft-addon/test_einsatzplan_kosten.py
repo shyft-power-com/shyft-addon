@@ -26,3 +26,13 @@ def test_kosten_none_without_priced_hours_and_for_empty():
 
 def test_missing_revenue_counts_as_zero():
     assert app._compute_einsatzplan_kpis([_hour(1.0, None)])["kosten_eur"] == 1.0
+
+
+def test_archived_hours_use_their_quarter_accurate_net_cost():
+    archived = dict(_hour(1.0, 0.0), net_cost=0.8)
+    assert app._compute_einsatzplan_kpis([archived, _hour(2.0, 0.5)])["kosten_eur"] == 2.3
+
+
+def test_archived_hour_without_price_still_counts_via_net_cost():
+    archived = dict(_hour(None, None), net_cost=0.4)
+    assert app._compute_einsatzplan_kpis([archived])["kosten_eur"] == 0.4

@@ -2472,7 +2472,12 @@ def _compute_einsatzplan_kpis(hours):
 
     # Kosten = Netzbezug mal Strompreis MINUS Einspeiseerloes (negativ = Ertrag). Stunden ohne ermittelbaren Preis zaehlen nicht mit;
     # ohne eine einzige bepreiste Stunde gibt es keine Kennzahl.
-    kosten_eur = round(sum(h["cost"] - (h["revenue"] or 0.0) for h in priced), 2) if priced else None
+    # Archivierte Ist-Stunden bringen ihre viertelstundengenau abgerechneten Netto-Kosten mit ("net_cost").
+    net_hours = [h["net_cost"] if h.get("net_cost") is not None else h["cost"] - (h["revenue"] or 0.0)
+                 for h in hours if h.get("net_cost") is not None or h["cost"] is not None]
+    # HINWEIS (Gaskosten): costs_opt (Plan) enthaelt bei Anlagen mit BHKW/Gas (Spalten CO_*) vermutlich auch die Gaskosten, die Ist-Kosten aus den Sensordaten
+    # nicht. Fuer Anlagen ohne BHKW irrelevant; sollte der Unterschied relevant werden, den Plan hier auf Netzbezug * p_buy - Einspeiseerloes beschraenken.
+    kosten_eur = round(sum(net_hours), 2) if net_hours else None
 
     return {
         "kosten_eur": kosten_eur,
@@ -2577,6 +2582,8 @@ def _actual_hour_flows(hours_utc, midnight_utc, config):
             "cost": None if buy_price is None else energy["import"] * buy_price,
             "revenue": None if sell_price is None else energy["export"] * sell_price,
             "pv_used": pv or 0.0, "pv_fed": None if pv is None else min(energy["export"], pv),
+            # Netto-Ist-Kosten der Stunde aus dem Archiv: viertelstundengenau abgerechnet (siehe _effective_hour_prices) - genauer als Stundenenergie * Stundenpreis
+            "net_cost": (archive_by_hour.get(energy_archive.hour_key(hour)) or {}).get("actual_cost_eur"),
         }
     return result
 
@@ -13212,6 +13219,52 @@ def _sensor_history_kwh(sensor_key, start, end, config=None):
     return import_kwh, export_kwh
 
 
+def _sensor_history_slots_kwh(sensor_key, start, end, slot_minutes=15, config=None):
+    """Wie _sensor_history_kwh, aber aufgeteilt in aufeinanderfolgende Zeitfenster von slot_minutes Minuten ab start: Liste von (Bezug_kWh, Einspeisung_kWh)
+    je Fenster (mit EINEM Historie-Abruf). Grundlage der viertelstundengenauen Ist-Kosten (dynamische Tarife werden viertelstuendlich abgerechnet).
+    None ohne zugeordneten Sensor oder ohne Historie."""
+    config = config or _read_current_config()
+    entity_id = config.get("sensorMappings", {}).get(sensor_key, "")
+    if not entity_id:
+        return None
+    try:
+        unit = homeassistant_adapter.load_entity_state(entity_id).unit
+    except Exception:
+        unit = ""
+    try:
+        raw = homeassistant_adapter.load_entity_history_raw(entity_id, start, end)
+    except Exception as e:
+        print(f"[Shyft] Energie-Archiv: Historie von '{sensor_key}' konnte nicht geladen werden:", repr(e))
+        return None
+    if not raw:
+        return None
+    slot = timedelta(minutes=slot_minutes)
+    count = int(round((end - start) / slot))
+    slots = [[0.0, 0.0] for _ in range(count)]
+    for i, (last_changed, state) in enumerate(raw):
+        try:
+            kw = float(convert_to_expected_unit(sensor_key, state, unit)[0])
+        except (TypeError, ValueError):
+            continue  # "unknown"/"unavailable" etc.
+        seg_start = max(last_changed, start)
+        seg_end = min(raw[i + 1][0] if i + 1 < len(raw) else end, end)
+        for k in range(count):
+            slot_start, slot_end = start + k * slot, start + (k + 1) * slot
+            overlap = (min(seg_end, slot_end) - max(seg_start, slot_start)).total_seconds()
+            if overlap <= 0:
+                continue
+            if kw >= 0:
+                slots[k][0] += kw * overlap / 3600.0
+            else:
+                slots[k][1] += -kw * overlap / 3600.0
+    return [tuple(x) for x in slots]
+
+
+def _grid_import_export_slots_kwh(start, end, config=None):
+    "Netzbezug/-einspeisung je Viertelstunde im Intervall [start, end) aus dem Netz-Sensor, siehe _sensor_history_slots_kwh; None ohne Sensor/Historie."
+    return _sensor_history_slots_kwh("photovoltaic_powerflow_grid", start, end, 15, config)
+
+
 def _grid_import_export_kwh(start, end, config=None):
     "Netzbezug/-einspeisung (kWh) im Intervall [start, end) aus dem Netz-Sensor (photovoltaic_powerflow_grid), siehe _sensor_history_kwh - Grundlage der KOSTEN im Energie-Archiv."
     return _sensor_history_kwh("photovoltaic_powerflow_grid", start, end, config)
@@ -13372,7 +13425,8 @@ def finalize_completed_hour_periodically():
     try:
         import_kwh, export_kwh = _grid_import_export_kwh(hour_start, hour_end)
         usage_kwh = _household_usage_kwh(hour_start, hour_end)
-        energy_archive.finalize_hour(energy_archive.hour_key(hour_start), hour_end, import_kwh, export_kwh, usage_kwh)
+        price_buy, price_sell = _effective_hour_prices(_read_current_config(), hour_start, _grid_import_export_slots_kwh(hour_start, hour_end))
+        energy_archive.finalize_hour(energy_archive.hour_key(hour_start), hour_end, import_kwh, export_kwh, usage_kwh, price_buy, price_sell)
     except Exception as e:
         print("[Shyft] Energie-Archiv: Stundenabschluss fehlgeschlagen:", repr(e))
     backfill_missing_actual_hours(force=True)
@@ -13392,31 +13446,61 @@ _actual_cost_backfill_lock = threading.Lock()
 _actual_cost_backfill_last_run = 0.0
 
 
-def _historic_prices_for_hour(config, hour_start):
-    """(Einkaufspreis, Einspeisepreis) in EUR/kWh fuer eine bereits vergangene Stunde, ohne den damaligen Optimierungslauf: dynamische Tarife
-    aus der Boersenpreis-Historie (plus heutigem Tarif-Aufschlag, siehe spot_history_buy_prices), sonst aus der Tarif-Konfiguration. (None, None),
+def _historic_quarter_prices(config, hour_start):
+    """(Einkaufspreise, Einspeisepreise) in EUR/kWh je Viertelstunde (je 4 Werte) fuer eine bereits vergangene Stunde, ohne den damaligen Optimierungslauf: dynamische
+    Tarife aus der Boersenpreis-Historie (plus heutigem Tarif-Aufschlag, siehe spot_history_buy_prices), sonst aus der Tarif-Konfiguration. (None, None),
     wenn der Einkaufspreis nicht ermittelbar ist."""
     buy = None
     adder = _dynamic_tariff_adder(config)
     if adder is not None:
         spot, _ = _load_spot_history()
-        raw = spot.get(int(hour_start.timestamp() * 1000))
-        if raw is not None:
-            buy = raw + adder(hour_start)
+        start_ms = int(hour_start.timestamp() * 1000)
+        raws = [spot.get(start_ms + k * QUARTER_MS) for k in range(4)]
+        if None not in raws:
+            buy = [raw + adder(hour_start + timedelta(minutes=15 * k)) for k, raw in enumerate(raws)]
     if buy is None:
         try:
-            arr = compute_price_buy_array(config, hour_start, 1)
-            buy = arr[0] if arr else None
+            buy = compute_price_buy_quarters(config, hour_start, 1)
         except Exception as e:
             print("[Shyft] Ist-Kosten: Einkaufspreis nicht ermittelbar:", repr(e))
     if buy is None:
         return None, None
     try:
-        sell_arr = _price_sell_hourly(config, hour_start, 1)
-        sell = sell_arr[0] if sell_arr else 0.0
+        sell = _price_sell_quarters(config, hour_start, 1) or [0.0] * 4
     except Exception:
-        sell = 0.0
+        sell = [0.0] * 4
     return buy, sell
+
+
+def _historic_prices_for_hour(config, hour_start):
+    "(Einkaufspreis, Einspeisepreis) in EUR/kWh fuer eine vergangene Stunde als Durchschnitt der Viertelstundenpreise (siehe _historic_quarter_prices); (None, None), wenn nicht ermittelbar."
+    buy, sell = _historic_quarter_prices(config, hour_start)
+    if buy is None:
+        return None, None
+    return sum(buy) / 4.0, sum(sell) / 4.0
+
+
+def _quarter_weighted_price(prices, flows):
+    """Mit der jeweiligen Energie gewichteter Durchschnittspreis einer Stunde: prices = 4 Viertelstundenpreise, flows = 4 kWh-Werte (Bezug bzw. Einspeisung).
+    Ohne Energie (alles 0) der einfache Durchschnitt - der Wert ist dann ohne Wirkung auf die Kosten. Damit rechnet das Archiv (Kosten = kWh * Preis je Stunde)
+    exakt wie eine viertelstuendliche Abrechnung."""
+    total = sum(flows)
+    if total <= 1e-9:
+        return sum(prices) / len(prices)
+    return sum(p * f for p, f in zip(prices, flows)) / total
+
+
+def _effective_hour_prices(config, hour_start, grid_slots):
+    """(Einkaufspreis, Einspeisepreis) einer abgelaufenen Stunde fuer die Ist-Kosten im Archiv: Preise je Viertelstunde, gewichtet mit dem in dieser
+    Viertelstunde tatsaechlich bezogenen bzw. eingespeisten Strom (grid_slots aus _grid_import_export_slots_kwh). (None, None) ohne Preise oder ohne
+    Viertelstunden-Messwerte - der Aufrufer rechnet dann wie bisher mit dem Stundenpreis."""
+    if not grid_slots or len(grid_slots) != 4:
+        return None, None
+    buy, sell = _historic_quarter_prices(config, hour_start)
+    if buy is None:
+        return None, None
+    return (_quarter_weighted_price(buy, [s[0] for s in grid_slots]),
+            _quarter_weighted_price(sell, [s[1] for s in grid_slots]))
 
 
 def backfill_missing_actual_hours(force=False):
@@ -13450,10 +13534,11 @@ def backfill_missing_actual_hours(force=False):
             if import_kwh is None and export_kwh is None:
                 continue  # keine Netz-Sensor-Historie - nichts zu berechnen
             usage_kwh = _household_usage_kwh(hour_start, hour_end, config)
-            if energy_archive.finalize_hour(key, hour_end, import_kwh, export_kwh, usage_kwh):
+            eff_buy, eff_sell = _effective_hour_prices(config, hour_start, _grid_import_export_slots_kwh(hour_start, hour_end, config))
+            if energy_archive.finalize_hour(key, hour_end, import_kwh, export_kwh, usage_kwh, eff_buy, eff_sell):
                 written += 1
                 continue
-            price_buy, price_sell = _historic_prices_for_hour(config, hour_start)
+            price_buy, price_sell = (eff_buy, eff_sell) if eff_buy is not None else _historic_prices_for_hour(config, hour_start)
             if price_buy is None:
                 continue
             if energy_archive.record_actual_only_hour(key, import_kwh, export_kwh, usage_kwh, price_buy, price_sell):
