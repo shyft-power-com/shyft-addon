@@ -2389,6 +2389,8 @@ def _compute_einsatzplan_kpis(hours):
     Wert und wird in Stunden mit Netzeinspeisung negativ. Fuer ø Netzstrom UND Autarkie wird jede
     Stunde mit Einspeisung (negativer GR_sum) auf 0 gesetzt, d.h. Einspeisung wird gar nicht
     beruecksichtigt und nicht gegen Bezug gegengerechnet (Nutzer-Vorgabe):
+      - Kosten (EUR) = Summe(Netzbezug * Strompreis) - Summe(Einspeisung * Verkaufspreis); negativ = Ertrag. Plan: costs_opt - profits_opt
+        je Stunde, Ist: gemessener Bezug/gemessene Einspeisung mal Preis der Stunde.
       - Stromverbrauch (kWh) = Summe(Verbrauch)
       - o Netzstrom (Cent/kWh): NUR tatsaechlich eingekaufter (positiver) Netzstrom zaehlt -
         eingespeister Strom wird fuer diese Kennzahl ignoriert (nicht gegengerechnet), pro Stunde
@@ -2404,7 +2406,7 @@ def _compute_einsatzplan_kpis(hours):
       - Stromertrag (EUR) = Summe(Einspeiseerloes) - der Verguetungserloes aus Netzeinspeisung, im Plan direkt
         vom Optimierer berechnet (profits_opt), im Ist Einspeisung mal Einspeisepreis der Stunde."""
     if not hours:
-        return {"stromverbrauch_kwh": None, "netzstrom_preis_cent": None, "autarkie_pct": None,
+        return {"kosten_eur": None, "stromverbrauch_kwh": None, "netzstrom_preis_cent": None, "autarkie_pct": None,
                 "eigenverbrauch_pct": None, "stromertrag_eur": None}
 
     x_sum = sum(h["usage"] for h in hours)
@@ -2432,7 +2434,12 @@ def _compute_einsatzplan_kpis(hours):
         pv_fed_in_sum = sum(h["pv_fed"] for h in with_pv)
         eigenverbrauch_pct = round(max(0.0, min(100.0, (1 - pv_fed_in_sum / pv_used_sum) * 100)))
 
+    # Kosten = Netzbezug mal Strompreis MINUS Einspeiseerloes (negativ = Ertrag). Stunden ohne ermittelbaren Preis zaehlen nicht mit;
+    # ohne eine einzige bepreiste Stunde gibt es keine Kennzahl.
+    kosten_eur = round(sum(h["cost"] - (h["revenue"] or 0.0) for h in priced), 2) if priced else None
+
     return {
+        "kosten_eur": kosten_eur,
         "stromverbrauch_kwh": round(x_sum, 1),
         "netzstrom_preis_cent": netzstrom_preis_cent,
         "autarkie_pct": autarkie_pct,
@@ -5251,6 +5258,27 @@ def execute_car_charge_start(target_kw):
     time.sleep(CHARGING_STAGE_DELAY_SECONDS)
 
     call_recipe_stage(recipe.get("control", {}), branch_key="start")
+
+
+def execute_car_charge_adjust_power(target_kw):
+    """Aendert die Ladeleistung einer LAUFENDEN Ladung ohne Stopp und ohne Phasenwechsel (Aufrufer stellt sicher, dass die Phasenzahl gleich bleibt,
+    siehe _ev_same_phase_power_change): beim Drei-Schritt-Rezept nur die Stromstaerke, bei einer eigenen Automation derselbe "start"-Aufruf mit dem neuen Zielwert."""
+    config = _read_current_config()
+    if is_car_unplugged(config):
+        raise Exception("Auto ist nicht eingesteckt")
+    target_kw = min(target_kw, compute_wallbox_max_kw(config))
+    recipe = config.get("carChargeRecipe", {})
+    if recipe.get("type") == "ha_automation":
+        trigger_ha_automation_recipe(recipe, "start", target_kw)
+        return
+    if recipe.get("type") != "three_stage":
+        raise Exception("Kein Lade-Rezept konfiguriert")
+    _, amps = compute_charging_phases_and_amps(target_kw)
+    amperage_stage = recipe.get("amperage", {})
+    amount_fields = amperage_stage.get("amountFields") or []
+    if not amount_fields:
+        raise Exception("Kein Feld für die Amperezahl konfiguriert")
+    call_recipe_stage(amperage_stage, extra_data={f: amps for f in amount_fields})
 
 
 def execute_car_charge_stop(target_kw=None):
@@ -12199,8 +12227,15 @@ def _extend_into_next_hour(group, current):
     vom 15-Minuten-Poll (process_shyft_actions): beide laufen um :00 gleichzeitig - ohne dieselbe Verlaengerung im Poll beendete er (und stoppte
     damit z.B. die Wallbox) eine Aktion, die der Stundenwechsel Sekunden spaeter noch verlaengert haette."""
     next_action = _find_next_hour_action(group, current)
-    if next_action is None or next_action.get("Target Value") != current.get("Target Value"):
+    if next_action is None:
         return None
+    power_change = None
+    if next_action.get("Target Value") != current.get("Target Value"):
+        # "Auto laden": bleibt die Phasenzahl gleich, wird verlaengert und nur die Leistung angepasst - Beenden+Neustart zur vollen
+        # Stunde waere nur fuer einen Phasenwechsel noetig (siehe needs_stop_before_phase_change).
+        if not _ev_same_phase_power_change(current, next_action):
+            return None
+        power_change = (current.get("Target Value"), next_action.get("Target Value"))
     current["Date End"] = next_action.get("Date End")
     current["Energy (electr)"] = (current.get("Energy (electr)") or 0) + (next_action.get("Energy (electr)") or 0)
     # costsopt/costsbase nur summieren, wenn mindestens eine der beiden Stunden sie tatsaechlich gesetzt hatte - sonst wuerden hier faelschlich
@@ -12212,7 +12247,43 @@ def _extend_into_next_hour(group, current):
     if current.get("costsbase") is not None or next_action.get("costsbase") is not None:
         current["costsbase"] = (current.get("costsbase") or 0) + (next_action.get("costsbase") or 0)
     current["Savings"] = (current.get("Savings") or 0) + (next_action.get("Savings") or 0)
+    if power_change is not None:
+        _apply_ev_power_change(current, *power_change)
     return next_action
+
+
+def _ev_same_phase_power_change(current, next_action):
+    """True, wenn zwei aufeinanderfolgende Optimierer-'Auto laden'-Aktionen unterschiedliche Leistung, aber dieselbe Phasenzahl haben
+    (gleiche 1-/3-phasig-Schwelle wie compute_charging_phases_and_amps/needs_stop_before_phase_change). PV-Ueberschuss-Aktionen sind
+    ausgenommen: ihre Leistung regelt die PV-Ueberschuss-Logik, nicht der Zielwert der Aktion."""
+    if current.get("Action Name") != EV_CHARGE_ACTION_NAME or next_action.get("Action Name") != EV_CHARGE_ACTION_NAME:
+        return False
+    if current.get("PV Surplus") or next_action.get("PV Surplus"):
+        return False
+    old_kw, new_kw = current.get("Target Value"), next_action.get("Target Value")
+    if not isinstance(old_kw, (int, float)) or not isinstance(new_kw, (int, float)) or old_kw <= 0 or new_kw <= 0:
+        return False
+    return compute_charging_phases_and_amps(old_kw)[0] == compute_charging_phases_and_amps(new_kw)[0]
+
+
+def _apply_ev_power_change(action, old_kw, new_kw):
+    """Stellt die laufende Wallbox bei einer ueber die Stundengrenze verlaengerten 'Auto laden'-Aktion auf die neue Leistung (ohne Stopp, Phasenzahl
+    unveraendert) und vermerkt die Aenderung im Log der Aktion. Ist die Aktion nicht wirklich gestartet (z.B. Steuerung deaktiviert), bleibt es bei
+    Zielwert und Log-Eintrag. Schlaegt das Umstellen fehl, wiederholt die Ladekontrolle den Befehl mit dem neuen Zielwert."""
+    action["Target Value"] = new_kw
+    note = f"Leistung von {_ev_check_kw(old_kw)} auf {_ev_check_kw(new_kw)} kW geändert (Phasenzahl unverändert, Ladevorgang läuft weiter)"
+    if action.get("Execution Status") == "yes, started":
+        try:
+            execute_car_charge_adjust_power(new_kw)
+        except Exception as e:
+            print(f"[Shyft] Auto laden: Leistungsanpassung auf {new_kw} kW fehlgeschlagen: {e!r}")
+            note += f" - Umstellen fehlgeschlagen: {e}"
+        # Ladekontrolle: kurze Einschwingzeit, damit der Leistungssprung nicht als Abweichung zaehlt
+        state = action.get("_evCheck")
+        if isinstance(state, dict):
+            state["grace_until_ms"] = time.time() * 1000 + EV_CHARGE_RETRY_GRACE_SECONDS * 1000
+            state["pending"], state["pending_n"] = None, 0
+    _append_action_log(action, note)
 
 
 # "Abgeloest" statt "beendet": Wird eine Aktion durch eine andere ihrer Familie abgeloest, die im selben Moment startet

@@ -8537,7 +8537,7 @@ function formatEinsatzplanValue(value, unit, decimals) {
     return unit ? `${formatted} ${unit}` : `${formatted}`;
 }
 
-// Reihenfolge/Einheiten/Nachkommastellen der vier Kacheln - dieselben Keys stehen sowohl auf
+// Reihenfolge/Einheiten/Nachkommastellen der Kacheln - dieselben Keys stehen sowohl auf
 // Top-Level von 'einsatzplan' (voller Zeitraum) als auch unter 'einsatzplan.heute'/'.morgen'
 // (siehe _compute_einsatzplan_kpis in app.py).
 // "Berechnet um XX:XX Uhr" in der Einsatzplan-Legende wird farblich markiert, je aelter der
@@ -8548,6 +8548,7 @@ const EINSATZPLAN_STALE_WARN_MS = (60 + 10) * 60 * 1000;  // 1:10 h
 const EINSATZPLAN_STALE_ERROR_MS = (2 * 60 + 10) * 60 * 1000;  // 2:10 h
 
 const EINSATZPLAN_STATS = [
+    ['kosten_eur', 'Kosten', '€', 2],
     ['stromverbrauch_kwh', 'Stromverbrauch', 'kWh', 0],
     ['netzstrom_preis_cent', 'ø Netzstrom', 'ct/kWh', 1],
     ['autarkie_pct', 'Autarkie', '%', 0],
@@ -8575,7 +8576,9 @@ function buildEinsatzplanCard(einsatzplan, optimizerRunning) {
         stat.className = 'einsatzplanStat';
         const labelEl = document.createElement('div');
         labelEl.className = 'einsatzplanStatLabel';
-        labelEl.textContent = label;
+        // Kosten: ist heute oder morgen negativ (Einspeiseerloes uebersteigt den Bezug), heisst die Kachel "Kosten/Ertrag" (negativer Wert = Ertrag)
+        const isNegativeCost = key === 'kosten_eur' && ((heute[key] ?? 0) < 0 || (morgen && (morgen[key] ?? 0) < 0));
+        labelEl.textContent = isNegativeCost ? 'Kosten/Ertrag' : label;
         // Zwei grosse Zahlen "Heute | Morgen" (ohne Morgen nur eine), dahinter klein die Einheit.
         const valueRow = document.createElement('div');
         valueRow.className = 'einsatzplanStatValueRow';

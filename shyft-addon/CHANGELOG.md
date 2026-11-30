@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.45.405
+
+* **Auto laden: Der Ladevorgang stoppt zur vollen Stunde nicht mehr, solange die Phasenzahl gleich bleibt.** Unterscheiden sich zwei aufeinanderfolgende Stunden nur in der Ladeleistung (beide 1-phasig oder beide 3-phasig), wird die laufende Aktion verlängert und nur die Stromstärke an der Wallbox angepasst – kein Beenden und kein Neustart mehr. Die Leistungsänderung steht im Log der Aktion. Nur bei einem Wechsel zwischen 1 und 3 Phasen wird weiterhin gestoppt und neu gestartet, weil die Wallbox die Phasenzahl nur im Stillstand umstellen kann.
+* **Einsatzplan: neue Kachel „Kosten“ (als erste, vor „Stromverbrauch“).** Sie zeigt Netzbezug mal Strompreis minus Einspeiseerlös, für heute und morgen. Vergangene Stunden zählen mit den gemessenen Werten, ab der laufenden Stunde gilt der Plan des Optimierers. Ist der Wert negativ (Einspeiseerlös höher als der Bezug), heißt die Kachel „Kosten/Ertrag“.
+
 ## 0.0.45.404
 
 * **Fix: Eingaben (z. B. Batterie-Kapazität und Mindest-Ladestand) gingen beim Speichern verloren, das Feld blieb rot.** Beim Öffnen und Anklicken von Feldern löst die Konfigurationsseite mehrere Speicherungen kurz hintereinander aus. Sie benutzten dieselbe Zwischendatei – eine Speicherung scheiterte dann mit „No such file or directory: config.json.tmp“ (HTTP-Fehler 500), ihr Wert wurde nicht abgelegt, und die Seite fiel auf den Standardwert zurück. Jetzt hat jede Speicherung ihre eigene Zwischendatei, und gleichzeitige Speicherungen laufen nacheinander ab, sodass keine ältere eine neuere überschreibt.
