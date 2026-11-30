@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.45.420
+
+* **Börsenpreise jetzt in Viertelstunden (Quelle: Energy-Charts statt Awattar).** Der Börsen-Strompreis kommt von Energy-Charts (Fraunhofer ISE, Daten der Bundesnetzagentur | SMARD.de, CC BY 4.0) in 15-Minuten-Auflösung. Der Stundenpreis für den Optimierer ist der Durchschnitt der vier Viertelstundenpreise (identisch zum bisherigen Awattar-Stundenpreis); Optimierer-Eingabe, Brutto-/Netto-Rechnung, Aufschläge und Bubbles Preisprognose jenseits des veröffentlichten Fensters bleiben unverändert. Die Quelle steht klein unten auf dem Dashboard.
+* **Dashboard: Der Strompreis-Chart zeigt die 15-Minuten-Preise.** Alle übrigen Charts (Optimierer-Linien, PV, Temperatur …) bleiben stündlich. Auch die Prüfzeilen beim dynamischen Tarif zeigen die laufende Viertelstunde.
+* **Zeitfenster (Hoch-/Niedertarif, Modul 3) sind auf 15 Minuten genau eingebbar** (z. B. 17:30–19:15 Uhr). Bestehende Eingaben bleiben unverändert gültig. Der Einspeisepreis bei Direktvermarktung rechnet ebenfalls mit Viertelstundenpreisen.
+* **Ist-Kosten viertelstundengenau.** Das Energie-Archiv rechnet Netzbezug und Einspeisung je Viertelstunde mit dem jeweiligen Viertelstundenpreis (dynamische Tarife werden so abgerechnet); die Einsatzplan-Kachel „Kosten“ nutzt diese Werte für vergangene Stunden.
+* **Auto laden: günstigste Viertelstunden zuerst.** Der Optimierer plant weiter stündlich; die Energie jeder Stunde wird innerhalb der Stunde auf die günstigsten Viertelstunden gelegt, nur der Rest geht in teurere. Pausierte Energie wird auf die übrigen Viertelstunden umgelegt, höchstens zwei Wechsel (laden/pausieren) je Stunde, die Phasenzahl bleibt innerhalb der Stunde gleich. Der Plan und jede Umstellung stehen im Log der Aktion, der Gewinn steckt in der Ersparnis.
+* **Warmwasser: Start um 15/30 Minuten verschieben.** Fällt der Preis in den ersten 15/30 Minuten stärker, als er in der Stunde danach steigt, startet der Vorgang (bei mehreren Stunden hintereinander der ganze Vorgang) später; sonst wie bisher zur vollen Stunde. Nicht bei überwiegend PV-betriebenen Stunden.
+* **Heizung: Preissprung innerhalb der Stunde.** Springt der Preis innerhalb einer Stunde um mehr als 4 Cent, richtet sich der Abschnitt vor dem Sprung nach dem Sollwert der Vorstunde, der Abschnitt danach nach dem der Folgestunde. Sonst keine Änderung.
+* **Neuer Schalter „¼ h“** an den Karten „Auto laden“, „Warmwasser“ und „Heizung“ auf der Gerätesteuerung-Seite: die Viertelstunden-Steuerung lässt sich je Aktionstyp ausschalten (Standard: an).
+* **Der Aktions-Abgleich (Starten/Beenden/Verlängern) läuft jetzt alle 15 Minuten** statt nur zur vollen Stunde, damit verschobene und geteilte Aktionen zur Viertelstunde beginnen und enden.
+* **Auto laden: Der Ladevorgang stoppt zur vollen Stunde nicht mehr, solange die Phasenzahl gleich bleibt.** Unterscheiden sich zwei aufeinanderfolgende Stunden nur in der Ladeleistung (beide 1-phasig oder beide 3-phasig), wird die laufende Aktion verlängert und nur die Stromstärke an der Wallbox angepasst – kein Beenden und kein Neustart mehr. Die Leistungsänderung steht im Log der Aktion. Nur bei einem Wechsel zwischen 1 und 3 Phasen wird weiterhin gestoppt und neu gestartet, weil die Wallbox die Phasenzahl nur im Stillstand umstellen kann.
+* **Einsatzplan: neue Kachel „Kosten“ (als erste, vor „Stromverbrauch“).** Sie zeigt Netzbezug mal Strompreis minus Einspeiseerlös, für heute und morgen. Vergangene Stunden zählen mit den gemessenen Werten, ab der laufenden Stunde gilt der Plan des Optimierers. Ist der Wert negativ (Einspeiseerlös höher als der Bezug), heißt die Kachel „Kosten/Ertrag“.
+
 ## 0.0.45.419
 
 * **Fix: Link "Jetzt aktualisieren" im Update-Hinweis führte weiterhin auf eine 404-Seite.** Seit Home Assistant 2026.2 heißen Add-ons „Apps“, und die alten `/hassio/addon/...`-Seiten gibt es nicht mehr. Der Link zeigt jetzt auf die Detailseite der App unter `/config/app/<slug>/info`.

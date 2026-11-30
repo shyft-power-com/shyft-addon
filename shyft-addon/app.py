@@ -11,6 +11,7 @@ import ev_tiers
 import energy_archive
 import base_load
 import fossil_comparison
+import quarter_plan
 
 import os
 from flask import Flask, send_from_directory, jsonify, request, Response
@@ -904,7 +905,7 @@ _last_site_data_submit = {"at": None}
 #   - "fixed":            ein fester Arbeitspreis (electricityFixedCent) fuer jede Stunde
 #   - "ht_nt":            Hoch-/Niedertarif - electricityHtCent in den electricityHtWindows-
 #                         Zeitfenstern (Wochentag + Stundenfenster, LOKALE Zeit), sonst electricityNtCent
-#   - "dynamic":          EPEX-Day-Ahead-Boersenpreis (Awattar-API, brutto) + fester Aufschlag
+#   - "dynamic":          EPEX-Day-Ahead-Boersenpreis (Energy-Charts-API, brutto) + fester Aufschlag
 #                         (electricityDynamicSurchargeCent) - deckt Netzentgelt/Abgaben/Steuer/Marge
 #                         zusammen als ein Wert ab ("Dynamischer Tarif + fixe Netzentgelte")
 #   - "dynamic_variable": §14a-Modul-3 ("Dynamischer Tarif + variable Netzentgelte") - EPEX-
@@ -920,69 +921,92 @@ _last_site_data_submit = {"at": None}
 # staticConfig-Wert "Electricity Price Buy" bleibt unangetastet, bis der Server umgestellt ist.
 # ============================================================================
 
-AWATTAR_URL = "https://api.awattar.de/v1/marketdata"
-AWATTAR_CACHE_PATH = "/data/awattar_cache.json"
-AWATTAR_CACHE_TTL_SECONDS = 1800  # halbstuendlich frisch holen reicht (Day-Ahead aendert sich nur 1x/Tag)
-# Wie viele Kalendertage rueckwaerts nach einem echten Awattar-Preis fuer dieselbe Uhrzeit gesucht
+# Boersenpreise: Energy-Charts (Fraunhofer ISE, Daten der Bundesnetzagentur | SMARD.de, CC BY 4.0) liefern den EPEX-Day-Ahead-Preis seit der
+# Umstellung des Marktes in VIERTELSTUNDEN-Aufloesung (netto, EUR/MWh). Der Optimierer rechnet weiter stuendlich: der Stundenpreis ist der
+# Durchschnitt der vier Viertelstundenpreise (_quarters_to_hourly). Die Quelle wird im Dashboard unten genannt (SPOT_PRICE_SOURCE_TEXT).
+ENERGY_CHARTS_URL = "https://api.energy-charts.info/price"
+ENERGY_CHARTS_BIDDING_ZONE = "DE-LU"
+SPOT_PRICE_SOURCE_TEXT = "Börsenpreise: Energy-Charts (Fraunhofer ISE), Datenquelle Bundesnetzagentur | SMARD.de, CC BY 4.0"
+SPOT_CACHE_PATH = "/data/energy_charts_cache.json"
+SPOT_CACHE_TTL_SECONDS = 1800  # halbstuendlich frisch holen reicht (Day-Ahead aendert sich nur 1x/Tag)
+QUARTER_MS = 15 * 60 * 1000
+# Wie viele Kalendertage rueckwaerts nach einem echten Boersenpreis fuer dieselbe Uhrzeit gesucht
 # wird, wenn eine Stunde jenseits des veroeffentlichten Fensters liegt (siehe compute_price_buy_array,
 # Modi "dynamic"/"dynamic_variable"). Deckt den vollen 72h-Standardhorizont (optimizer_period=48 + 24)
 # ab, selbst wenn der naechste Tag noch nicht veroeffentlicht ist.
 PRICE_FALLBACK_MAX_DAYS_BACK = 8
-# Awattar liefert den Marktpreis netto (EUR/MWh) - dieselbe 19%-Aufschlagsrechnung, mit der
-# _fetch_awattar_prices daraus einen Brutto-Preis (EUR/kWh) macht, braucht electricity_price_preview
+# Die Boerse liefert den Marktpreis netto (EUR/MWh) - dieselbe 19%-Aufschlagsrechnung, mit der
+# _fetch_spot_quarters daraus einen Brutto-Preis (EUR/kWh) macht, braucht electricity_price_preview
 # umgekehrt (Brutto -> Netto), um beide Werte in der Pruefzeile anzuzeigen (siehe Nutzer-Vorgabe:
 # andere Anbieter wie Tibber zeigen ihren "Spotpreis" netto, ein reiner Brutto-Vergleich fuehrte
 # sonst zu einer scheinbar viel zu grossen, unerklaerten Differenz).
-AWATTAR_VAT_FACTOR = 1.19
+SPOT_VAT_FACTOR = 1.19
 
 
-def _fetch_awattar_prices(force_refresh=False):
-    """{hour_start_epoch_ms: EUR/kWh} des aktuell von Awattar veroeffentlichten Fensters (heute +,
-    ab ~13 Uhr, morgen). Brutto (Awattar liefert EUR/MWh netto -> *1.19/1000). Mit Datei-Cache
-    (AWATTAR_CACHE_TTL_SECONDS), damit der stuendliche sync_site_data die API nicht bei jedem Lauf
-    trifft - force_refresh=True umgeht den Cache und fragt Awattar in jedem Fall neu (siehe
-    day_ahead_prices_newly_available). Rueckgabe {} bei Fehler/leer - der Aufrufer faellt dann auf den
-    letzten bekannten Wert bzw. gar keinen p_buy_addon-Send zurueck."""
+def _parse_energy_charts_prices(body):
+    """{quarter_start_epoch_ms: EUR/kWh brutto} aus der JSON-Antwort von Energy-Charts (unix_seconds + price in EUR/MWh netto).
+    Luecken (price null) werden ausgelassen."""
+    prices = {}
+    seconds, values = (body or {}).get("unix_seconds") or [], (body or {}).get("price") or []
+    for ts, value in zip(seconds, values):
+        if value is None:
+            continue
+        try:
+            prices[int(ts) * 1000] = round(float(value) / 1000.0 * SPOT_VAT_FACTOR, 5)
+        except (TypeError, ValueError):
+            continue
+    return prices
+
+
+def _request_energy_charts(start_date, end_date):
+    """Ruft Energy-Charts fuer den Datumsbereich (date, lokale Tage Europe/Berlin laut API) ab und gibt {quarter_start_epoch_ms: EUR/kWh brutto}
+    zurueck. Wirft bei Netz-/HTTP-Fehlern."""
+    resp = requests.get(ENERGY_CHARTS_URL, params={"bzn": ENERGY_CHARTS_BIDDING_ZONE, "start": start_date.isoformat(), "end": end_date.isoformat()}, timeout=25)
+    resp.raise_for_status()
+    return _parse_energy_charts_prices(resp.json())
+
+
+def _quarters_to_hourly(quarters):
+    """{hour_start_epoch_ms: Mittelwert} aus {quarter_start_epoch_ms: Preis} - nur Stunden, fuer die alle vier Viertelstunden vorliegen
+    (der Stundenpreis ist der Durchschnitt der 15-Minuten-Preise)."""
+    by_hour = {}
+    for ts, price in quarters.items():
+        by_hour.setdefault(ts - ts % 3600000, {})[ts] = price
+    return {hour: round(sum(q.values()) / 4.0, 5) for hour, q in by_hour.items() if len(q) == 4}
+
+
+def _fetch_spot_quarters(force_refresh=False):
+    """{quarter_start_epoch_ms: EUR/kWh} (brutto) des aktuell veroeffentlichten Fensters (gestern bis zum letzten veroeffentlichten Tag, ab ~13 Uhr
+    inkl. morgen) von Energy-Charts. Mit Datei-Cache (SPOT_CACHE_TTL_SECONDS), damit der stuendliche sync_site_data die API nicht bei jedem Lauf
+    trifft - force_refresh=True umgeht den Cache und fragt in jedem Fall neu (siehe day_ahead_prices_newly_available). Bei einem Abruffehler
+    werden die letzten echten (schon etwas aelteren) Daten weiterverwendet, sonst {} - der Aufrufer meldet dann "Strompreis fehlt"."""
     try:
-        with open(AWATTAR_CACHE_PATH, "r") as f:
+        with open(SPOT_CACHE_PATH, "r") as f:
             cached = json.load(f)
     except Exception:
         cached = None
-    if not force_refresh and cached and time.time() - cached.get("fetched_at", 0) < AWATTAR_CACHE_TTL_SECONDS and cached.get("prices"):
+    if not force_refresh and cached and time.time() - cached.get("fetched_at", 0) < SPOT_CACHE_TTL_SECONDS and cached.get("prices"):
         return {int(k): v for k, v in cached["prices"].items()}
     try:
-        # Ohne start/end liefert Awattar nur die naechsten 24 h ab der aktuellen Stunde - obwohl ab
-        # dem Nachmittag der komplette Folgetag (bis 24 Uhr) veroeffentlicht ist. Deshalb explizit
-        # anfragen: 24 h zurueck (fuer den Tage-zurueck-Fallback) bis 72 h voraus (Awattar liefert
-        # nur, was schon veroeffentlicht ist).
-        hour_ms = int(time.time() // 3600) * 3600 * 1000
-        resp = requests.get(AWATTAR_URL, params={"start": hour_ms - 24 * 3600 * 1000, "end": hour_ms + 72 * 3600 * 1000}, timeout=20)
-        resp.raise_for_status()
-        rows = resp.json().get("data", [])
+        today = _local_now().date()
+        prices = _request_energy_charts(today - timedelta(days=1), today + timedelta(days=3))
     except Exception as e:
-        print("[Shyft] Awattar-Preise konnten nicht geladen werden:", repr(e))
-        # Lieber die letzten echten (wenn auch schon etwas aelteren) Marktdaten weiterverwenden als
-        # komplett leer zurueckzugeben - sonst liefert compute_price_buy_array bei einem einzelnen
-        # verpassten Abruf sofort None, und p_buy_addon wird fuer diesen stuendlichen Sync gar nicht
-        # erst an den Server gesendet (der dort zuletzt gespeicherte Preis friert dann bis zum
-        # naechsten erfolgreichen Sync ein).
+        print("[Shyft] Boersenpreise (Energy-Charts) konnten nicht geladen werden:", repr(e))
         if cached and cached.get("prices"):
             return {int(k): v for k, v in cached["prices"].items()}
         return {}
-    prices = {}
-    for row in rows:
-        try:
-            # EUR/MWh netto -> EUR/kWh brutto (19% USt)
-            prices[int(row["start_timestamp"])] = round(float(row["marketprice"]) / 1000.0 * AWATTAR_VAT_FACTOR, 5)
-        except (KeyError, TypeError, ValueError):
-            continue
     if prices:
         try:
-            with open(AWATTAR_CACHE_PATH, "w") as f:
+            with open(SPOT_CACHE_PATH, "w") as f:
                 json.dump({"fetched_at": time.time(), "prices": {str(k): v for k, v in prices.items()}}, f)
         except Exception as e:
-            print("[Shyft] Awattar-Cache konnte nicht geschrieben werden:", repr(e))
+            print("[Shyft] Boersenpreis-Cache konnte nicht geschrieben werden:", repr(e))
     return prices
+
+
+def _fetch_spot_prices(force_refresh=False):
+    "{hour_start_epoch_ms: EUR/kWh brutto}: Durchschnitt der Viertelstundenpreise je vollstaendiger Stunde (siehe _fetch_spot_quarters/_quarters_to_hourly). {} bei Fehler/leer."
+    return _quarters_to_hourly(_fetch_spot_quarters(force_refresh))
 
 
 BUBBLE_PRICE_PREDICTION_CACHE_PATH = "/data/bubble_price_prediction_cache.json"
@@ -1021,7 +1045,7 @@ def _request_bubble_price_prediction():
     echtem Marktpreis oder None) zurueck (({}, None) ohne Zugangstoken/Nutzer). Bevorzugt das rohe energyforecast-JSON (api_body, enthaelt price_origin), sonst
     Datetime Array + Price (text) ohne Marktgrenze. Wirft bei Fehlern."""
     if is_demo_mode():
-        return {}, None  # Demo-Modus: nie Bubble aufrufen (Dashboard nutzt dann die Live-Awattar-Preise)
+        return {}, None  # Demo-Modus: nie Bubble aufrufen (Dashboard nutzt dann die Live-Energy-Charts-Preise)
     user_id = extract_shyft_user_id(shyft_adapter.bubble_token)
     if not user_id:
         return {}, None
@@ -1094,11 +1118,11 @@ def _fetch_bubble_price_prediction():
     """{hour_start_epoch_ms: EUR/kWh netto} aus Bubbles eigener Strompreisprognose (Antwortfeld
     "price_prediction" von provide_input_output_csv - "Datetime Array" (Unix-ms, stuendlich) +
     "Price (text)", komma-dezimal ';'-getrennt, reiner Boersenpreis netto). Deckt laut Test einen
-    mehrtaegigen Horizont ab (~4-5 Tage), im Gegensatz zu Awattars eigenem Fenster (i.d.R. nur
+    mehrtaegigen Horizont ab (~4-5 Tage), im Gegensatz zu der Boerse eigenem Fenster (i.d.R. nur
     heute+morgen) - dient compute_price_buy_array als besserer Fallback fuer Stunden, die (noch)
-    nicht im echten Awattar-Fenster liegen, statt ein aelteres Tagesprofil wiederzuverwenden.
+    nicht im echten Energy-Charts-Fenster liegen, statt ein aelteres Tagesprofil wiederzuverwenden.
 
-    Gleiches Datei-Cache-Muster wie _fetch_awattar_prices (return {} bei Fehler/leer, faellt bei
+    Gleiches Datei-Cache-Muster wie _fetch_spot_prices (return {} bei Fehler/leer, faellt bei
     einem fehlgeschlagenen Abruf auf den letzten Cache-Stand zurueck) - sonst wuerde jeder
     sync_site_data-Lauf einen vollen provide_input_output_csv-Request (inkl. Optimizer-CSV) ausloesen,
     nur um den Preis-Teil der Antwort zu nutzen. Neu geholt wird zweimal taeglich kurz nach Bubbles Aktualisierung
@@ -1139,7 +1163,7 @@ def _bubble_last_market_hour():
 # - Bubbles Reihe enthaelt dort selbst noch echte Preise (price_origin "market", Bubble-Lauf nach der Veroeffentlichung gegen 13 Uhr): die Prognose beginnt
 #   in der Stunde danach und ist nicht an den letzten echten Preis angebunden. Aufschlag = letzter echter Preis minus Prognose der ersten Folgestunde minus
 #   BUBBLE_MIDNIGHT_STEP_EUR (der uebliche Preisrueckgang um Mitternacht gehoert nicht zum Niveaufehler), der Preis laeuft also ohne Sprung weiter.
-# - Awattar ist weiter als Bubbles echte Preise (oder Bubble liefert kein price_origin): Aufschlag = letzter Awattar-Preis minus Bubble-Prognose fuer genau
+# - Energy-Charts ist weiter als Bubbles echte Preise (oder Bubble liefert kein price_origin): Aufschlag = letzter Energy-Charts-Preis minus Bubble-Prognose fuer genau
 #   diese Stunde (der Prognosefehler).
 BUBBLE_BIAS_MELT_PER_HOUR_EUR = 0.0  # Abschmelzen der Differenz je Stunde (EUR/kWh netto); 0 = Differenz bleibt ueber den ganzen Zeitraum bestehen
 # Mittlerer Preisrueckgang von 23 auf 0 Uhr (echte Preise, 660 Tage: im Mittel 0,49 ct, Median 0,37 ct; seit August 2026 0,88 ct, Winter 25/26 0,26 ct, netto).
@@ -1156,14 +1180,14 @@ def _bubble_bias(by_hour, bubble_by_hour):
         last = market_end
         compare_hour = last + timedelta(hours=1)
         compare_label = "erste Prognosestunde"
-        actual_net = by_hour[last] / AWATTAR_VAT_FACTOR if last in by_hour else bubble_by_hour.get(last)
+        actual_net = by_hour[last] / SPOT_VAT_FACTOR if last in by_hour else bubble_by_hour.get(last)
         if actual_net is not None:
             actual_net -= BUBBLE_MIDNIGHT_STEP_EUR  # Vergleichswert ohne den ueblichen Rueckgang ueber Mitternacht
     elif by_hour:
         last = max(by_hour)
         compare_hour = last
         compare_label = "Prognose fuer diese Stunde"
-        actual_net = by_hour[last] / AWATTAR_VAT_FACTOR
+        actual_net = by_hour[last] / SPOT_VAT_FACTOR
     else:
         return None
     forecast_net = bubble_by_hour.get(compare_hour)
@@ -1217,16 +1241,16 @@ def _forecast_markup_gross(h, seam):
 
 
 def _resolve_fallback_price(h, by_hour, bubble_by_hour, bias=None, markup=False):
-    """Brutto-Preis (EUR/kWh) fuer eine Stunde jenseits des echten Awattar-Fensters: zuerst Bubbles
+    """Brutto-Preis (EUR/kWh) fuer eine Stunde jenseits des echten Energy-Charts-Fensters: zuerst Bubbles
     eigene Strompreisprognose (_fetch_bubble_price_prediction, netto -> brutto konvertiert - deckt
     i.d.R. den gesamten Optimierungszeitraum ab; mit Niveaukorrektur um den Fehler am Ende der
     echten Preise, siehe _bubble_bias), sonst als letzter Rueckfall ein echter
-    Awattar-Preis derselben Uhrzeit bis zu PRICE_FALLBACK_MAX_DAYS_BACK Tage zurueck. None, wenn
+    Energy-Charts-Preis derselben Uhrzeit bis zu PRICE_FALLBACK_MAX_DAYS_BACK Tage zurueck. None, wenn
     beides fehlschlaegt - der Aufrufer faellt dann selbst auf den zuletzt aufgeloesten Wert zurueck.
     markup=True (Einkaufspreis): zusaetzlich der mit dem Vorlauf wachsende Sicherheitsaufschlag (FORECAST_MARKUP_POINTS)."""
     bubble_price = bubble_by_hour.get(h)
     if bubble_price is not None:
-        price = (bubble_price + _bubble_bias_offset(h, bias)) * AWATTAR_VAT_FACTOR
+        price = (bubble_price + _bubble_bias_offset(h, bias)) * SPOT_VAT_FACTOR
         if markup:
             seam = bias[0] if bias else (max(by_hour) if by_hour else None)
             price += _forecast_markup_gross(h, seam)
@@ -1259,30 +1283,64 @@ def _netzentgelt_tariff_for_hour(local_dt, windows, quarters):
     return "standard"
 
 
+def _window_minutes(window):
+    "(von, bis) eines Zeitfensters in Minuten seit Mitternacht. Neben from/to (volle Stunden, 'to' bis 24) gibt es die optionalen Felder fromMinute/toMinute (0/15/30/45, Standard 0) - aeltere Konfigurationen ohne sie gelten unveraendert."
+    a = int(window["from"]) * 60 + int(window.get("fromMinute") or 0)
+    b = int(window["to"]) * 60 + int(window.get("toMinute") or 0)
+    return a, b
+
+
 def _hour_in_ht_windows(local_dt, windows):
-    "True, wenn local_dt (lokale Zeit) in einem der HT-Zeitfenster liegt. Fenster: {weekday 0=Mo, from 0-23, to 1-24}; to<=from = ueber Mitternacht."
-    wd, hour = local_dt.weekday(), local_dt.hour
+    """True, wenn local_dt (lokale Zeit, Stunde UND Minute) in einem der Zeitfenster liegt. Fenster: {weekday 0=Mo, from 0-23, to 1-24, optional fromMinute/toMinute};
+    to<=from = ueber Mitternacht. Fuer eine Viertelstunde wird deren Beginn geprueft - die Fenster sind viertelstundengenau, damit ist das exakt."""
+    wd, minute_of_day = local_dt.weekday(), local_dt.hour * 60 + local_dt.minute
     for w in windows or []:
         try:
             if int(w["weekday"]) != wd:
                 continue
-            a, b = int(w["from"]), int(w["to"])
+            a, b = _window_minutes(w)
         except (KeyError, TypeError, ValueError):
             continue
         if b > a:
-            if a <= hour < b:
+            if a <= minute_of_day < b:
                 return True
         else:  # Wrap ueber Mitternacht, z.B. 22 -> 6
-            if hour >= a or hour < b:
+            if minute_of_day >= a or minute_of_day < b:
                 return True
     return False
 
 
-def compute_price_buy_array(config, base_time_utc, hours):
-    """Stuendlicher Einkaufspreis (EUR/kWh) ab base_time_utc fuer 'hours' Stunden - je nach
-    electricityTariffMode. None, wenn der gewaehlte Modus nicht ausreichend konfiguriert ist
-    (dann sendet sync_site_data kein p_buy_addon und der Server nutzt weiter seinen eigenen Preis)."""
+def _hour_floor_utc(dt):
+    return dt.replace(minute=0, second=0, microsecond=0)
+
+
+def _spot_by_hour_and_quarter():
+    """(by_hour, by_quarter, bubble_by_hour): echte Boersenpreise je Stunde (UTC, Mittel der vier Viertelstunden) und je Viertelstunde (UTC datetime) sowie
+    Bubbles Prognose je Stunde (netto) - die Grundlage fuer Einkaufs- und Verkaufspreis. by_hour/by_quarter leer, wenn keine Boersenpreise vorliegen."""
+    quarters = _fetch_spot_quarters()
+    by_quarter = {datetime.fromtimestamp(ts / 1000, tz=timezone.utc): price for ts, price in quarters.items()}
+    by_hour = {datetime.fromtimestamp(ts / 1000, tz=timezone.utc): price for ts, price in _quarters_to_hourly(quarters).items()}
+    bubble_by_hour = {}
+    for ts_ms, price in _fetch_bubble_price_prediction().items():
+        bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
+    return by_hour, by_quarter, bubble_by_hour
+
+
+def _average_quarters_to_hours(quarter_values):
+    "Stundenwerte (Durchschnitt je vier aufeinanderfolgende Viertelstunden) aus einer Viertelstunden-Liste; None bleibt None."
+    if quarter_values is None:
+        return None
+    return [round(sum(quarter_values[i:i + 4]) / 4.0, 5) for i in range(0, len(quarter_values) - len(quarter_values) % 4, 4)]
+
+
+def compute_price_buy_quarters(config, base_time_utc, hours):
+    """Einkaufspreis (EUR/kWh) je VIERTELSTUNDE ab base_time_utc (volle Stunde) fuer 'hours' Stunden (also 4*hours Werte) - je nach electricityTariffMode.
+    None, wenn der gewaehlte Modus nicht ausreichend konfiguriert ist (dann sendet sync_site_data kein p_buy_addon und der Server nutzt weiter seinen
+    eigenen Preis). Fenster (HT/NT, Modul 3) gelten viertelstundengenau, Boersenpreise kommen in 15-Minuten-Aufloesung; jenseits des veroeffentlichten
+    Fensters gilt Bubbles Stundenprognose gleichmaessig fuer alle vier Viertelstunden."""
     mode = config.get("electricityTariffMode") or "fixed"
+    base = _hour_floor_utc(base_time_utc)
+    quarter_starts = [base + timedelta(minutes=15 * i) for i in range(hours * 4)]
 
     def _cent(key):
         v = config.get(key)
@@ -1293,44 +1351,34 @@ def compute_price_buy_array(config, base_time_utc, hours):
 
     if mode == "fixed":
         p = _cent("electricityFixedCent")
-        return [p] * hours if p is not None else None
+        return [p] * (hours * 4) if p is not None else None
 
     if mode == "ht_nt":
         ht, nt = _cent("electricityHtCent"), _cent("electricityNtCent")
         if ht is None or nt is None:
             return None
         windows = config.get("electricityHtWindows") or []
-        out = []
-        for i in range(hours):
-            local_dt = (base_time_utc + timedelta(hours=i)).astimezone(get_ha_timezone())
-            out.append(ht if _hour_in_ht_windows(local_dt, windows) else nt)
-        return out
+        tz = get_ha_timezone()
+        return [ht if _hour_in_ht_windows(q.astimezone(tz), windows) else nt for q in quarter_starts]
 
     if mode == "dynamic":
         surcharge = _cent("electricityDynamicSurchargeCent")
         if surcharge is None:
             return None
-        spot = _fetch_awattar_prices()  # {epoch_ms: EUR/kWh brutto}
-        if not spot:
+        by_hour, by_quarter, bubble_by_hour = _spot_by_hour_and_quarter()
+        if not by_quarter:
             return None
-        by_hour = {}
-        for ts_ms, price in spot.items():
-            by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-        bubble_by_hour = {}
-        for ts_ms, price in _fetch_bubble_price_prediction().items():
-            bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-        # Fehlende Randstunden (jenseits des veroeffentlichten Awattar-Fensters): zuerst Bubbles
+        # Fehlende Randstunden (jenseits des veroeffentlichten Fensters): zuerst Bubbles
         # eigene, mehrtaegige Strompreisprognose verwenden (siehe _resolve_fallback_price) - eine
         # echte, tagesspezifische Prognose statt eines wiederverwendeten aelteren Tagesprofils. Nur
-        # wenn die ebenfalls fehlt, auf den letzten Tag mit echten Awattar-Daten zurueckfallen (bis
+        # wenn die ebenfalls fehlt, auf den letzten Tag mit echten Boersendaten zurueckfallen (bis
         # zu PRICE_FALLBACK_MAX_DAYS_BACK Tage), zuletzt auf den vorherigen Wert.
         bias = _bubble_bias(by_hour, bubble_by_hour)
         out = []
-        for i in range(hours):
-            h = (base_time_utc + timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
-            price = by_hour.get(h)
+        for q in quarter_starts:
+            price = by_quarter.get(q)
             if price is None:
-                price = _resolve_fallback_price(h, by_hour, bubble_by_hour, bias, markup=True)
+                price = _resolve_fallback_price(_hour_floor_utc(q), by_hour, bubble_by_hour, bias, markup=True)
             if price is None:
                 price = out[-1] - surcharge if out else 0.0
             out.append(round(price + surcharge, 5))
@@ -1343,36 +1391,36 @@ def compute_price_buy_array(config, base_time_utc, hours):
             return None
         windows = config.get("electricityNetzentgeltWindows") or []
         quarters = set(config.get("electricityNetzentgeltQuarters") or [])
-        spot = _fetch_awattar_prices()  # {epoch_ms: EUR/kWh brutto}
-        if not spot:
+        by_hour, by_quarter, bubble_by_hour = _spot_by_hour_and_quarter()
+        if not by_quarter:
             return None
-        by_hour = {}
-        for ts_ms, price in spot.items():
-            by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-        bubble_by_hour = {}
-        for ts_ms, price in _fetch_bubble_price_prediction().items():
-            bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
         bias = _bubble_bias(by_hour, bubble_by_hour)
+        tz = get_ha_timezone()
         out = []
         prev_raw_price = None
-        for i in range(hours):
-            h = (base_time_utc + timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
-            raw_price = by_hour.get(h)
+        for q in quarter_starts:
+            raw_price = by_quarter.get(q)
             if raw_price is None:
                 # Siehe "dynamic"-Zweig oben: erst Bubbles eigene mehrtaegige Preisprognose, dann ein
-                # echter Awattar-Preis eines frueheren Tages, zuletzt der vorherige Wert (Notnagel -
+                # echter Boersenpreis eines frueheren Tages, zuletzt der vorherige Wert (Notnagel -
                 # erzeugte ohne den Bubble-Fallback einen eingefrorenen Preisverlauf, siehe
                 # CHANGELOG 0.0.45.88).
-                raw_price = _resolve_fallback_price(h, by_hour, bubble_by_hour, bias, markup=True)
+                raw_price = _resolve_fallback_price(_hour_floor_utc(q), by_hour, bubble_by_hour, bias, markup=True)
             if raw_price is None:
                 raw_price = prev_raw_price if prev_raw_price is not None else 0.0
-            tariff = _netzentgelt_tariff_for_hour(h.astimezone(get_ha_timezone()), windows, quarters)
+            tariff = _netzentgelt_tariff_for_hour(q.astimezone(tz), windows, quarters)
             netzentgelt = ht if tariff == "ht" else (nt if tariff == "nt" else standard)
             out.append(round(raw_price + netzentgelt, 5))
             prev_raw_price = raw_price
         return out
 
     return None
+
+
+def compute_price_buy_array(config, base_time_utc, hours):
+    """Stuendlicher Einkaufspreis (EUR/kWh) ab base_time_utc fuer 'hours' Stunden - der Durchschnitt der vier Viertelstundenpreise (siehe
+    compute_price_buy_quarters). Das ist, was der Optimierer bekommt (p_buy_addon). None, wenn der Tarif nicht ausreichend konfiguriert ist."""
+    return _average_quarters_to_hours(compute_price_buy_quarters(config, base_time_utc, hours))
 
 
 # Einspeisung: entweder fester Verguetungssatz (electricitySellCent, bisheriges Verhalten - auch fuer Bestandskunden ohne electricitySellMode) oder
@@ -1400,45 +1448,46 @@ def _direct_marketing_cost_eur(config):
         return None
 
 
-def compute_price_sell_array(config, base_time_utc, hours):
-    """Stuendlicher Einspeisepreis (EUR/kWh) ab base_time_utc fuer 'hours' Stunden bei Direktvermarktung: Boersenpreis (netto, EPEX Day-Ahead - ohne
-    Mehrwertsteuer, so wird er ausgezahlt) minus Kostenabzug des Direktvermarkters. Die Boersenpreise kommen wie beim dynamischen Stromtarif aus Awattar
-    (veroeffentlichtes Fenster) und danach aus Bubbles Preisprognose samt abschmelzender Fehlerkorrektur (siehe _resolve_fallback_price) - der Preis kann
-    also negativ werden. None, wenn nicht Direktvermarktung gewaehlt ist, der Kostenabzug fehlt oder keine Boersenpreise vorliegen."""
+def compute_price_sell_quarters(config, base_time_utc, hours):
+    """Einspeisepreis (EUR/kWh) je VIERTELSTUNDE ab base_time_utc (volle Stunde) fuer 'hours' Stunden (4*hours Werte) bei Direktvermarktung: Boersenpreis
+    (netto, EPEX Day-Ahead - ohne Mehrwertsteuer, so wird er ausgezahlt) minus Kostenabzug des Direktvermarkters. Die Boersenpreise kommen wie beim
+    dynamischen Stromtarif aus Energy-Charts (veroeffentlichtes Fenster) und danach aus Bubbles Preisprognose samt abschmelzender Fehlerkorrektur
+    (siehe _resolve_fallback_price) - der Preis kann also negativ werden. None, wenn nicht Direktvermarktung gewaehlt ist, der Kostenabzug fehlt oder
+    keine Boersenpreise vorliegen."""
     if electricity_sell_mode(config) != ELECTRICITY_SELL_MODE_DIRECT_MARKETING:
         return None
     cost = _direct_marketing_cost_eur(config)
     if cost is None:
         return None
-    spot = _fetch_awattar_prices()  # {epoch_ms: EUR/kWh brutto}
-    if not spot:
+    by_hour, by_quarter, bubble_by_hour = _spot_by_hour_and_quarter()
+    if not by_quarter:
         return None
-    by_hour = {}
-    for ts_ms, price in spot.items():
-        by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-    bubble_by_hour = {}
-    for ts_ms, price in _fetch_bubble_price_prediction().items():
-        bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
     bias = _bubble_bias(by_hour, bubble_by_hour)
+    base = _hour_floor_utc(base_time_utc)
     out = []
     prev_gross = None
-    for i in range(hours):
-        h = (base_time_utc + timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
-        gross = by_hour.get(h)
+    for i in range(hours * 4):
+        q = base + timedelta(minutes=15 * i)
+        gross = by_quarter.get(q)
         if gross is None:
-            gross = _resolve_fallback_price(h, by_hour, bubble_by_hour, bias)
+            gross = _resolve_fallback_price(_hour_floor_utc(q), by_hour, bubble_by_hour, bias)
         if gross is None:
             gross = prev_gross if prev_gross is not None else 0.0
-        out.append(round(gross / AWATTAR_VAT_FACTOR - cost, 5))
+        out.append(round(gross / SPOT_VAT_FACTOR - cost, 5))
         prev_gross = gross
     return out
+
+
+def compute_price_sell_array(config, base_time_utc, hours):
+    "Stuendlicher Einspeisepreis (EUR/kWh) bei Direktvermarktung - der Durchschnitt der vier Viertelstundenpreise (siehe compute_price_sell_quarters); None, wenn nicht berechenbar."
+    return _average_quarters_to_hours(compute_price_sell_quarters(config, base_time_utc, hours))
 
 
 def describe_missing_sell_price(config):
     "Klartext, warum bei Direktvermarktung kein Einspeisepreis berechnet werden konnte."
     if _direct_marketing_cost_eur(config) is None:
         return "Der Kostenabzug der Direktvermarktung ist nicht eingetragen. Trage ihn auf der Konfigurationsseite unter „Strom“ ein."
-    return "Der Einspeisepreis (Direktvermarktung) fehlt: die Börsenpreise von Awattar konnten nicht geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
+    return "Der Einspeisepreis (Direktvermarktung) fehlt: die Börsenpreise konnten nicht von Energy-Charts geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
 
 
 @app.route("/electricity/price-preview", methods=["GET"])
@@ -1458,40 +1507,40 @@ def electricity_price_preview():
     if surcharge_ct is None:
         return jsonify({"ok": False, "reason": "no_surcharge"})
 
-    spot = _fetch_awattar_prices()  # {hour_start_epoch_ms: EUR/kWh brutto}
+    spot = _fetch_spot_quarters()  # {quarter_start_epoch_ms: EUR/kWh brutto}
     if not spot:
         return jsonify({"ok": False, "reason": "no_spot"})
 
     now = datetime.now(timezone.utc)
-    hour_start_ms = int(now.replace(minute=0, second=0, microsecond=0).timestamp() * 1000)
-    spot_eur = spot.get(hour_start_ms)
-    if spot_eur is None:  # aktuelle Stunde nicht abgedeckt -> letzten bekannten Wert davor nehmen
-        past = [ts for ts in spot if ts <= hour_start_ms]
+    quarter_start_ms = int(now.timestamp() * 1000) // QUARTER_MS * QUARTER_MS
+    spot_eur = spot.get(quarter_start_ms)
+    if spot_eur is None:  # aktuelle Viertelstunde nicht abgedeckt -> letzten bekannten Wert davor nehmen
+        past = [ts for ts in spot if ts <= quarter_start_ms]
         spot_eur = spot[max(past)] if past else spot[min(spot)]
 
     spot_ct = round(spot_eur * 100.0, 2)
-    spot_ct_netto = round(spot_ct / AWATTAR_VAT_FACTOR, 2)
+    spot_ct_netto = round(spot_ct / SPOT_VAT_FACTOR, 2)
     total_ct = round(spot_ct + surcharge_ct, 2)
     now_local = now.astimezone(get_ha_timezone())
-    hour_local = now_local.replace(minute=0, second=0, microsecond=0)
+    quarter_local = datetime.fromtimestamp(quarter_start_ms / 1000, tz=timezone.utc).astimezone(get_ha_timezone())
 
-    # Awattar veroeffentlicht nur Stundenpreise - es gibt keinen 15-Minuten-Kurs zum Anzeigen.
+    # "hour" heisst aus Kompatibilitaetsgruenden weiter so, ist aber die laufende VIERTELSTUNDE (Boersenpreise kommen in 15-Minuten-Aufloesung).
     return jsonify({
         "ok": True,
         "surcharge_ct": round(surcharge_ct, 2),
         "spot_ct": spot_ct,
         "spot_ct_netto": spot_ct_netto,
         "generated_at": now_local.isoformat(),
-        "hour": {"start": hour_local.isoformat(), "total_ct": total_ct},
+        "hour": {"start": quarter_local.isoformat(), "total_ct": total_ct},
     })
 
 
-def _contiguous_hour_blocks(hours, tariff):
-    "Zusammenhaengende Stundenfolgen (= Zeitfenster) einer Tarifstufe aus hours=[(utc, local, tariff)] als Liste von [(utc, local), ...] in zeitlicher Reihenfolge."
+def _contiguous_slot_blocks(slots, tariff):
+    "Zusammenhaengende Zeitfolgen (= Zeitfenster) einer Tarifstufe aus slots=[(utc, local, tariff)] als Liste von [(utc, local), ...] in zeitlicher Reihenfolge."
     blocks, run = [], []
-    for hour_utc, hour_local, hour_tariff in hours:
-        if hour_tariff == tariff:
-            run.append((hour_utc, hour_local))
+    for slot_utc, slot_local, slot_tariff in slots:
+        if slot_tariff == tariff:
+            run.append((slot_utc, slot_local))
         elif run:
             blocks.append(run)
             run = []
@@ -1500,45 +1549,30 @@ def _contiguous_hour_blocks(hours, tariff):
     return blocks
 
 
-def _pick_preview_hour(blocks, current_hour_utc):
-    """Waehlt die Stunde fuer die Preis-Pruefzeile einer Tarifstufe (blocks aus _contiguous_hour_blocks, nicht
-    leer) - nie die erste oder letzte Stunde eines Zeitfensters, weil ein Tarif auch mitten in einer Stunde
-    beginnen/enden kann und diese Randstunden dann gemischt sind: nach vorne (naechstes Fenster) die zweite
-    Stunde des Fensters (hat es nur eine, diese), nach hinten (zuletzt zurueckliegendes Fenster) die
-    vorletzte. Liegt die laufende Stunde im Fenster: eine Innenstunde bleibt, die erste Stunde wird zur zweiten
-    (nach vorne), die letzte zur vorletzten (nach hinten). Gibt es kein Fenster mit laufender Stunde, gilt das
-    naechste spaetere Fenster, sonst das letzte zurueckliegende."""
-    def forward(block):
-        return block[min(1, len(block) - 1)]
-
-    def backward(block):
-        return block[max(len(block) - 2, 0)]
-
+def _pick_preview_slot(blocks, current_slot_utc):
+    """Waehlt die Viertelstunde fuer die Preis-Pruefzeile einer Tarifstufe (blocks aus _contiguous_slot_blocks, nicht leer): die laufende
+    Viertelstunde, wenn sie in einem Fenster dieser Stufe liegt, sonst die erste des naechsten spaeteren Fensters, sonst die letzte des zuletzt
+    zurueckliegenden. Die Fenster sind viertelstundengenau, daher sind auch Randviertelstunden eindeutig."""
     for block in blocks:
-        for position, hour in enumerate(block):
-            if hour[0] == current_hour_utc:
-                if position == 0:
-                    return forward(block)
-                if position == len(block) - 1:
-                    return backward(block)
-                return hour
+        for slot in block:
+            if slot[0] == current_slot_utc:
+                return slot
     for block in blocks:
-        if block[0][0] > current_hour_utc:
-            return forward(block)
-    return backward(blocks[-1])
+        if block[0][0] > current_slot_utc:
+            return block[0]
+    return blocks[-1][-1]
 
 
 @app.route("/electricity/variable-tariff-preview", methods=["POST"])
 def electricity_variable_tariff_preview():
     """Pruefzeile je Tarifstufe im Modus "Dynamischer Tarif + variable Netzentgelte" (Modul 3): zeigt fuer
     Niedertarif, Hochtarif und Standardtarif den Gesamtpreis (fixe Preisbestandteile + Boersen-Brutto) EINER
-    passenden Stunde von heute - die laufende Stunde, wenn sie in einem Zeitfenster dieser Tarifstufe liegt,
-    sonst die des naechsten spaeteren, sonst des zuletzt zurueckliegenden Fensters; jeweils nie die erste oder
-    letzte Stunde eines Fensters (siehe _pick_preview_hour). Eingaben kommen im Body (noch nicht gespeichert, waehrend der
-    Nutzer tippt): nt_ct/ht_ct/standard_ct (je optional), windows, quarters. Awattar liefert nur Stundenpreise,
-    daher eine Stunde statt einer Viertelstunde. Antwort immer HTTP 200; je Tarifstufe ein "status":
-    ok | no_window (heute keine Stunde in dieser Stufe) | quarter_inactive (HT/NT: aktuelles Quartal nicht
-    gewaehlt) | no_spot (kein Boersenpreis fuer diese Stunde)."""
+    passenden VIERTELSTUNDE von heute - die laufende, wenn sie in einem Zeitfenster dieser Tarifstufe liegt,
+    sonst die des naechsten spaeteren, sonst des zuletzt zurueckliegenden Fensters (siehe _pick_preview_slot). Eingaben kommen im Body (noch nicht
+    gespeichert, waehrend der Nutzer tippt): nt_ct/ht_ct/standard_ct (je optional), windows, quarters. Antwort immer HTTP 200; je Tarifstufe
+    ein "status": ok | no_window (heute keine Viertelstunde in dieser Stufe) | quarter_inactive (HT/NT: aktuelles Quartal nicht
+    gewaehlt) | no_spot (kein Boersenpreis fuer diese Viertelstunde). start/end (Minuten seit Mitternacht, lokal) beschreiben die Viertelstunde;
+    start_hour/end_hour bleiben fuer aeltere Frontends erhalten."""
     body = request.get_json(silent=True) or {}
 
     def _ct(key):
@@ -1557,7 +1591,7 @@ def electricity_variable_tariff_preview():
             continue
     fixed_ct = {"nt": _ct("nt_ct"), "ht": _ct("ht_ct"), "standard": _ct("standard_ct")}
 
-    spot = _fetch_awattar_prices()  # {hour_start_epoch_ms: EUR/kWh brutto}
+    spot = _fetch_spot_quarters()  # {quarter_start_epoch_ms: EUR/kWh brutto}
     if not spot:
         return jsonify({"ok": False, "reason": "no_spot"})
 
@@ -1565,40 +1599,43 @@ def electricity_variable_tariff_preview():
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(tz)
     today = now_local.date()
-    current_hour_utc = now_utc.replace(minute=0, second=0, microsecond=0)
+    current_slot_utc = datetime.fromtimestamp(int(now_utc.timestamp() * 1000) // QUARTER_MS * QUARTER_MS / 1000, tz=timezone.utc)
 
-    # Alle Stunden des heutigen Kalendertags (lokal) - 23/25 an Zeitumstellungstagen.
-    hours = []
-    hour_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    # Alle Viertelstunden des heutigen Kalendertags (lokal) - 92/100 an Zeitumstellungstagen.
+    slots = []
+    slot_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
     while True:
-        hour_local = hour_utc.astimezone(tz)
-        if hour_local.date() != today:
+        slot_local = slot_utc.astimezone(tz)
+        if slot_local.date() != today:
             break
-        hours.append((hour_utc, hour_local, _netzentgelt_tariff_for_hour(hour_local, windows, quarters)))
-        hour_utc += timedelta(hours=1)
+        slots.append((slot_utc, slot_local, _netzentgelt_tariff_for_hour(slot_local, windows, quarters)))
+        slot_utc += timedelta(minutes=15)
 
     quarter_active_today = ((today.month - 1) // 3 + 1) in quarters
     result = {}
     for tariff in ("nt", "ht", "standard"):
-        blocks = _contiguous_hour_blocks(hours, tariff)
+        blocks = _contiguous_slot_blocks(slots, tariff)
         if not blocks:
             result[tariff] = {"status": "quarter_inactive" if tariff != "standard" and not quarter_active_today else "no_window"}
             continue
-        hour_start_utc, hour_start_local = _pick_preview_hour(blocks, current_hour_utc)
-        relation = "current" if hour_start_utc == current_hour_utc else ("next" if hour_start_utc > current_hour_utc else "past")
-        spot_eur = spot.get(int(hour_start_utc.timestamp() * 1000))
+        slot_start_utc, slot_start_local = _pick_preview_slot(blocks, current_slot_utc)
+        relation = "current" if slot_start_utc == current_slot_utc else ("next" if slot_start_utc > current_slot_utc else "past")
+        spot_eur = spot.get(int(slot_start_utc.timestamp() * 1000))
         if spot_eur is None:
             result[tariff] = {"status": "no_spot"}
             continue
         spot_ct = round(spot_eur * 100.0, 2)
         fixed = fixed_ct[tariff]
+        start_min = slot_start_local.hour * 60 + slot_start_local.minute
         result[tariff] = {
             "status": "ok",
             "relation": relation,
-            "start_hour": hour_start_local.hour,
-            "end_hour": hour_start_local.hour + 1,
+            "start": start_min,
+            "end": start_min + 15,
+            "start_hour": slot_start_local.hour,
+            "end_hour": slot_start_local.hour + 1,
             "spot_ct": spot_ct,
-            "spot_ct_netto": round(spot_ct / AWATTAR_VAT_FACTOR, 2),  # Boerse ohne Mehrwertsteuer (andere Apps, z.B. Tibber, zeigen den Spotpreis netto)
+            "spot_ct_netto": round(spot_ct / SPOT_VAT_FACTOR, 2),  # Boerse ohne Mehrwertsteuer (andere Apps, z.B. Tibber, zeigen den Spotpreis netto)
             "fixed_ct": fixed,
             "total_ct": round(spot_ct + fixed, 2) if fixed is not None else None,
         }
@@ -1631,11 +1668,11 @@ def describe_missing_buy_price(config):
     if mode == "dynamic":
         if config.get("electricityDynamicSurchargeCent") in (None, ""):
             return f"Der Strompreis fehlt: beim dynamischen Tarif ist kein Aufschlag eingetragen. Trage ihn {where} ein."
-        return "Der Strompreis fehlt: die Börsenpreise von Awattar konnten nicht geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
+        return "Der Strompreis fehlt: die Börsenpreise konnten nicht von Energy-Charts geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
     if mode == "dynamic_variable":
         if any(config.get(k) in (None, "") for k in ("electricityNetzentgeltHtCent", "electricityNetzentgeltNtCent", "electricityNetzentgeltStandardCent")):
             return f"Der Strompreis fehlt: beim dynamischen Tarif mit variablen Netzentgelten fehlt mindestens ein Netzentgelt (HT, NT oder Standard). Trage sie {where} ein."
-        return "Der Strompreis fehlt: die Börsenpreise von Awattar konnten nicht geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
+        return "Der Strompreis fehlt: die Börsenpreise konnten nicht von Energy-Charts geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
     return f"Der Strompreis fehlt: der Tarifmodus „{mode}“ ist unbekannt. Wähle {where} einen Tarif."
 
 
@@ -2486,6 +2523,8 @@ def _compute_einsatzplan_kpis(hours):
     Wert und wird in Stunden mit Netzeinspeisung negativ. Fuer ø Netzstrom UND Autarkie wird jede
     Stunde mit Einspeisung (negativer GR_sum) auf 0 gesetzt, d.h. Einspeisung wird gar nicht
     beruecksichtigt und nicht gegen Bezug gegengerechnet (Nutzer-Vorgabe):
+      - Kosten (EUR) = Summe(Netzbezug * Strompreis) - Summe(Einspeisung * Verkaufspreis); negativ = Ertrag. Plan: costs_opt - profits_opt
+        je Stunde, Ist: gemessener Bezug/gemessene Einspeisung mal Preis der Stunde.
       - Stromverbrauch (kWh) = Summe(Verbrauch)
       - o Netzstrom (Cent/kWh): NUR tatsaechlich eingekaufter (positiver) Netzstrom zaehlt -
         eingespeister Strom wird fuer diese Kennzahl ignoriert (nicht gegengerechnet), pro Stunde
@@ -2501,7 +2540,7 @@ def _compute_einsatzplan_kpis(hours):
       - Stromertrag (EUR) = Summe(Einspeiseerloes) - der Verguetungserloes aus Netzeinspeisung, im Plan direkt
         vom Optimierer berechnet (profits_opt), im Ist Einspeisung mal Einspeisepreis der Stunde."""
     if not hours:
-        return {"stromverbrauch_kwh": None, "netzstrom_preis_cent": None, "autarkie_pct": None,
+        return {"kosten_eur": None, "stromverbrauch_kwh": None, "netzstrom_preis_cent": None, "autarkie_pct": None,
                 "eigenverbrauch_pct": None, "stromertrag_eur": None}
 
     x_sum = sum(h["usage"] for h in hours)
@@ -2529,7 +2568,17 @@ def _compute_einsatzplan_kpis(hours):
         pv_fed_in_sum = sum(h["pv_fed"] for h in with_pv)
         eigenverbrauch_pct = round(max(0.0, min(100.0, (1 - pv_fed_in_sum / pv_used_sum) * 100)))
 
+    # Kosten = Netzbezug mal Strompreis MINUS Einspeiseerloes (negativ = Ertrag). Stunden ohne ermittelbaren Preis zaehlen nicht mit;
+    # ohne eine einzige bepreiste Stunde gibt es keine Kennzahl.
+    # Archivierte Ist-Stunden bringen ihre viertelstundengenau abgerechneten Netto-Kosten mit ("net_cost").
+    net_hours = [h["net_cost"] if h.get("net_cost") is not None else h["cost"] - (h["revenue"] or 0.0)
+                 for h in hours if h.get("net_cost") is not None or h["cost"] is not None]
+    # HINWEIS (Gaskosten): costs_opt (Plan) enthaelt bei Anlagen mit BHKW/Gas (Spalten CO_*) vermutlich auch die Gaskosten, die Ist-Kosten aus den Sensordaten
+    # nicht. Fuer Anlagen ohne BHKW irrelevant; sollte der Unterschied relevant werden, den Plan hier auf Netzbezug * p_buy - Einspeiseerloes beschraenken.
+    kosten_eur = round(sum(net_hours), 2) if net_hours else None
+
     return {
+        "kosten_eur": kosten_eur,
         "stromverbrauch_kwh": round(x_sum, 1),
         "netzstrom_preis_cent": netzstrom_preis_cent,
         "autarkie_pct": autarkie_pct,
@@ -2569,18 +2618,23 @@ def _actual_hour_energy(hour_start_utc, archive_by_hour, pv_by_hour):
     return result
 
 
-def _price_sell_hourly(config, base_utc, hours):
-    "Einspeisepreis (EUR/kWh) je Stunde ab base_utc gemaess Einspeise-Modus der Konfiguration (siehe sync_site_data); None, wenn nicht ermittelbar."
+def _price_sell_quarters(config, base_utc, hours):
+    "Einspeisepreis (EUR/kWh) je VIERTELSTUNDE (4*hours Werte) ab base_utc gemaess Einspeise-Modus der Konfiguration; None, wenn nicht ermittelbar."
     mode = electricity_sell_mode(config)
     if mode == ELECTRICITY_SELL_MODE_NONE:
-        return [0.0] * hours
+        return [0.0] * (hours * 4)
     if mode == ELECTRICITY_SELL_MODE_DIRECT_MARKETING:
-        return compute_price_sell_array(config, base_utc, hours)
+        return compute_price_sell_quarters(config, base_utc, hours)
     try:
         sell_cent = config.get("electricitySellCent")
-        return [float(sell_cent) / 100.0] * hours if sell_cent not in (None, "") else None
+        return [float(sell_cent) / 100.0] * (hours * 4) if sell_cent not in (None, "") else None
     except (TypeError, ValueError):
         return None
+
+
+def _price_sell_hourly(config, base_utc, hours):
+    "Einspeisepreis (EUR/kWh) je Stunde ab base_utc gemaess Einspeise-Modus der Konfiguration (siehe sync_site_data; Durchschnitt der Viertelstundenpreise); None, wenn nicht ermittelbar."
+    return _average_quarters_to_hours(_price_sell_quarters(config, base_utc, hours))
 
 
 def _local_day_hours(day_offset):
@@ -2626,6 +2680,8 @@ def _actual_hour_flows(hours_utc, midnight_utc, config):
             "cost": None if buy_price is None else energy["import"] * buy_price,
             "revenue": None if sell_price is None else energy["export"] * sell_price,
             "pv_used": pv or 0.0, "pv_fed": None if pv is None else min(energy["export"], pv),
+            # Netto-Ist-Kosten der Stunde aus dem Archiv: viertelstundengenau abgerechnet (siehe _effective_hour_prices) - genauer als Stundenenergie * Stundenpreis
+            "net_cost": (archive_by_hour.get(energy_archive.hour_key(hour)) or {}).get("actual_cost_eur"),
         }
     return result
 
@@ -3265,27 +3321,33 @@ def readAussentemperatur():
 def readStrompreis():
     """Strompreis-Chart ab 0 Uhr heute (wie /dashboard/aussentemperatur, gleicher Grund).
     compute_price_buy_array deckt dabei auch bereits vergangene Stunden des heutigen Tages korrekt mit
-    echten Awattar-Marktpreisen ab (nicht nur Zukunft). 'knownHours' (siehe Nutzer-Vorgabe): wie viele
-    Stunden ab labels[0] bereits von Awattar veroeffentlichte, also BEKANNTE (nicht vorhergesagte)
+    echten Energy-Charts-Marktpreisen ab (nicht nur Zukunft). 'knownHours' (siehe Nutzer-Vorgabe): wie viele
+    Stunden ab labels[0] bereits von Energy-Charts veroeffentlichte, also BEKANNTE (nicht vorhergesagte)
     Preise sind - diese sollen im Chart durchgezogen bleiben, auch wenn sie in der Zukunft liegen; erst
     danach beginnt die gestrichelte eigene Prognose. Nur ein zusammenhaengender Praefix zaehlt (bricht
-    an der ersten Luecke ab) - Awattar veroeffentlicht ein durchgehendes Fenster, keine einzelnen
+    an der ersten Luecke ab) - Energy-Charts veroeffentlicht ein durchgehendes Fenster, keine einzelnen
     Stunden verstreut in der Zukunft."""
     config = _read_current_config()
     midnight_local = _hour_floor(_local_now().replace(hour=0))
     midnight_utc = midnight_local.astimezone(timezone.utc)
-    prices = compute_price_buy_array(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
+    quarter_prices = compute_price_buy_quarters(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
+    prices = _average_quarters_to_hours(quarter_prices) or []
     labels = [(midnight_local + timedelta(hours=i)).isoformat() for i in range(len(prices))]
+    quarter_labels = [(midnight_utc + timedelta(minutes=15 * i)).astimezone(get_ha_timezone()).isoformat() for i in range(len(quarter_prices))]
     try:
-        awattar_prices = _fetch_awattar_prices()
+        spot_quarters = _fetch_spot_quarters()
     except Exception:
-        awattar_prices = {}
-    known_hours = 0
-    for label in labels:
-        if int(datetime.fromisoformat(label).timestamp() * 1000) not in awattar_prices:
+        spot_quarters = {}
+    known_quarters = 0
+    for label in quarter_labels:
+        if int(datetime.fromisoformat(label).timestamp() * 1000) not in spot_quarters:
             break
-        known_hours += 1
-    return jsonify({"status": "success", "labels": labels, "p_buy": prices, "knownHours": known_hours})
+        known_quarters += 1
+    mode = config.get("electricityTariffMode") or "fixed"
+    uses_spot = mode in DYNAMIC_TARIFF_MODES or electricity_sell_mode(config) == ELECTRICITY_SELL_MODE_DIRECT_MARKETING
+    return jsonify({"status": "success", "labels": labels, "p_buy": prices, "knownHours": known_quarters // 4,
+                    "quarterLabels": quarter_labels, "p_buy_quarters": quarter_prices, "knownQuarters": known_quarters,
+                    "source": SPOT_PRICE_SOURCE_TEXT if uses_spot else None})
 
 
 @app.route("/dashboard/battery-soc-forecast-vs-actual", methods=["GET"])
@@ -5381,6 +5443,27 @@ def execute_car_charge_start(target_kw):
     call_recipe_stage(recipe.get("control", {}), branch_key="start")
 
 
+def execute_car_charge_adjust_power(target_kw):
+    """Aendert die Ladeleistung einer LAUFENDEN Ladung ohne Stopp und ohne Phasenwechsel (Aufrufer stellt sicher, dass die Phasenzahl gleich bleibt,
+    siehe _ev_same_phase_power_change): beim Drei-Schritt-Rezept nur die Stromstaerke, bei einer eigenen Automation derselbe "start"-Aufruf mit dem neuen Zielwert."""
+    config = _read_current_config()
+    if is_car_unplugged(config):
+        raise Exception("Auto ist nicht eingesteckt")
+    target_kw = min(target_kw, compute_wallbox_max_kw(config))
+    recipe = config.get("carChargeRecipe", {})
+    if recipe.get("type") == "ha_automation":
+        trigger_ha_automation_recipe(recipe, "start", target_kw)
+        return
+    if recipe.get("type") != "three_stage":
+        raise Exception("Kein Lade-Rezept konfiguriert")
+    _, amps = compute_charging_phases_and_amps(target_kw)
+    amperage_stage = recipe.get("amperage", {})
+    amount_fields = amperage_stage.get("amountFields") or []
+    if not amount_fields:
+        raise Exception("Kein Feld für die Amperezahl konfiguriert")
+    call_recipe_stage(amperage_stage, extra_data={f: amps for f in amount_fields})
+
+
 def execute_car_charge_stop(target_kw=None):
     config = _read_current_config()
     recipe = config.get("carChargeRecipe", {})
@@ -5836,11 +5919,11 @@ PRICE_LOW_THRESHOLD_CENT = 25
 
 
 def _current_gross_buy_price_eur(config):
-    """Brutto-Einkaufspreis der aktuellen Stunde (EUR/kWh) - exakt der Wert, den der Strompreis-Chart (readStrompreis) fuer diese Stunde zeigt: Boersenpreis inkl. Aufschlag/Netzentgelt bzw. fester/HT-NT-Tarif aus der Konfiguration (siehe compute_price_buy_array). None, wenn der Tarif nicht (ausreichend) konfiguriert ist oder keine Preise vorliegen."""
+    """Brutto-Einkaufspreis der aktuellen Viertelstunde (EUR/kWh) - exakt der Wert, den der Strompreis-Chart (readStrompreis) fuer diese Viertelstunde zeigt: Boersenpreis inkl. Aufschlag/Netzentgelt bzw. fester/HT-NT-Tarif aus der Konfiguration (siehe compute_price_buy_array). None, wenn der Tarif nicht (ausreichend) konfiguriert ist oder keine Preise vorliegen."""
     midnight_utc = _hour_floor(_local_now().replace(hour=0)).astimezone(timezone.utc)
-    now_hour_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    prices = compute_price_buy_array(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
-    index = int((now_hour_utc - midnight_utc).total_seconds() // 3600)
+    now_utc = datetime.now(timezone.utc)
+    prices = compute_price_buy_quarters(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
+    index = int((now_utc - midnight_utc).total_seconds() // 900)
     if index < 0 or index >= len(prices):
         return None
     return prices[index]
@@ -5984,7 +6067,7 @@ def compute_wb_p_min():
 # ---- Laderegel: Endwert-Stufen des E-Autos (siehe ev_tiers.py) ----------------------------------------------------------------------------
 # Preis-Historie fuer die Quantile: Boersenpreis (brutto, ohne Netzentgelt/Aufschlag) je Stunde. Gespeichert wird der Boersenpreis statt
 # des fertigen Einkaufspreises, damit eine spaetere Tarif-Aenderung (Netzentgelt, Aufschlag) rueckwirkend gilt.
-SPOT_HISTORY_PATH = "/data/spot_price_history.json"
+SPOT_HISTORY_PATH = "/data/spot_price_history_quarters.json"  # Viertelstunden-Historie (die frueheren Stunden-Dateien spot_price_history.json bleiben ungenutzt liegen)
 SPOT_HISTORY_DAYS = 35
 SPOT_HISTORY_KEEP_DAYS = 42
 SPOT_HISTORY_BACKFILL_CHUNK_DAYS = 7
@@ -5994,7 +6077,7 @@ _spot_history_lock = threading.Lock()
 
 
 def _load_spot_history():
-    "({hour_start_epoch_ms: EUR/kWh brutto}, meta) - leer, wenn die Datei fehlt oder unlesbar ist."
+    "({quarter_start_epoch_ms: EUR/kWh brutto}, meta) - leer, wenn die Datei fehlt oder unlesbar ist."
     try:
         with open(SPOT_HISTORY_PATH, "r") as f:
             data = json.load(f)
@@ -6014,36 +6097,35 @@ def _save_spot_history(prices, meta):
 
 
 def update_spot_price_history():
-    """Haelt die Boersenpreis-Historie der letzten SPOT_HISTORY_DAYS Tage aktuell: uebernimmt die bereits vergangenen Stunden aus dem
-    Awattar-Fenster des stuendlichen Syncs und fuellt Luecken (erster Start, laengere Pause) in Wochen-Abschnitten bei Awattar nach -
-    hoechstens einmal je SPOT_HISTORY_BACKFILL_RETRY_SECONDS, damit ein Ausfall der API den Sync nicht ausbremst."""
+    """Haelt die Boersenpreis-Historie (Viertelstunden) der letzten SPOT_HISTORY_DAYS Tage aktuell: uebernimmt die bereits vergangenen
+    Viertelstunden aus dem Fenster des stuendlichen Syncs und fuellt Luecken (erster Start, laengere Pause) in Wochen-Abschnitten bei
+    Energy-Charts nach - hoechstens einmal je SPOT_HISTORY_BACKFILL_RETRY_SECONDS, damit ein Ausfall der API den Sync nicht ausbremst."""
     with _spot_history_lock:
         prices, meta = _load_spot_history()
-        hour_ms = int(time.time() // 3600) * 3600 * 1000
+        now_ms = int(time.time() * 1000)
+        quarter_ms = now_ms - now_ms % QUARTER_MS
         day_ms = 24 * 3600 * 1000
-        for ts, price in _fetch_awattar_prices().items():
-            if ts < hour_ms:
+        for ts, price in _fetch_spot_quarters().items():
+            if ts < quarter_ms:
                 prices[ts] = price
-        window_start = hour_ms - SPOT_HISTORY_DAYS * day_ms
-        have = sum(1 for ts in prices if window_start <= ts < hour_ms)
-        if have < 0.95 * SPOT_HISTORY_DAYS * 24 and time.time() - meta.get("last_backfill_attempt", 0) > SPOT_HISTORY_BACKFILL_RETRY_SECONDS:
+        window_start = quarter_ms - SPOT_HISTORY_DAYS * day_ms
+        have = sum(1 for ts in prices if window_start <= ts < quarter_ms)
+        if have < 0.95 * SPOT_HISTORY_DAYS * 96 and time.time() - meta.get("last_backfill_attempt", 0) > SPOT_HISTORY_BACKFILL_RETRY_SECONDS:
             meta["last_backfill_attempt"] = time.time()
-            chunk_ms = SPOT_HISTORY_BACKFILL_CHUNK_DAYS * day_ms
-            start = window_start
-            while start < hour_ms:
-                end = min(start + chunk_ms, hour_ms)
+            first_day = datetime.fromtimestamp(window_start / 1000, tz=timezone.utc).astimezone(get_ha_timezone()).date()
+            last_day = _local_now().date()
+            day = first_day
+            while day <= last_day:
+                chunk_end = min(day + timedelta(days=SPOT_HISTORY_BACKFILL_CHUNK_DAYS - 1), last_day)
                 try:
-                    resp = requests.get(AWATTAR_URL, params={"start": start, "end": end}, timeout=20)
-                    resp.raise_for_status()
-                    for row in resp.json().get("data", []):
-                        ts = int(row["start_timestamp"])
-                        if ts < hour_ms:
-                            prices[ts] = round(float(row["marketprice"]) / 1000.0 * AWATTAR_VAT_FACTOR, 5)
+                    for ts, price in _request_energy_charts(day, chunk_end).items():
+                        if ts < quarter_ms:
+                            prices[ts] = price
                 except Exception as e:
-                    print("[Shyft] Preis-Historie: Nachfuellen bei Awattar fehlgeschlagen:", repr(e))
+                    print("[Shyft] Preis-Historie: Nachfuellen bei Energy-Charts fehlgeschlagen:", repr(e))
                     break
-                start = end
-        cutoff = hour_ms - SPOT_HISTORY_KEEP_DAYS * day_ms
+                day = chunk_end + timedelta(days=1)
+        cutoff = quarter_ms - SPOT_HISTORY_KEEP_DAYS * day_ms
         prices = {ts: v for ts, v in prices.items() if ts >= cutoff}
         _save_spot_history(prices, meta)
 
@@ -6078,17 +6160,18 @@ def _dynamic_tariff_adder(config):
 
 
 def spot_history_buy_prices(config):
-    "Einkaufspreise (brutto, EUR/kWh) je Stunde der letzten SPOT_HISTORY_DAYS Tage mit dem heutigen Tarif; None ohne dynamischen Tarif."
+    "Einkaufspreise (brutto, EUR/kWh) je Stunde der letzten SPOT_HISTORY_DAYS Tage mit dem heutigen Tarif (Stundenpreis = Durchschnitt der vier Viertelstunden); None ohne dynamischen Tarif."
     adder = _dynamic_tariff_adder(config)
     if adder is None:
         return None
-    prices, _ = _load_spot_history()
+    quarters, _ = _load_spot_history()
     hour_ms = int(time.time() // 3600) * 3600 * 1000
     out = []
     for ts in range(hour_ms - SPOT_HISTORY_DAYS * 24 * 3600 * 1000, hour_ms, 3600 * 1000):
-        raw = prices.get(ts)
-        if raw is not None:
-            out.append(raw + adder(datetime.fromtimestamp(ts / 1000, tz=timezone.utc)))
+        slots = [quarters.get(ts + k * QUARTER_MS) for k in range(4)]
+        if None in slots:
+            continue
+        out.append(sum(raw + adder(datetime.fromtimestamp((ts + k * QUARTER_MS) / 1000, tz=timezone.utc)) for k, raw in enumerate(slots)) / 4.0)
     return out
 
 
@@ -10290,7 +10373,21 @@ def handle_shyft_action_start(action, actions_enabled, config):
     if label == "Auto laden":
         try:
             target = _apply_ev_pv_surplus_start_correction(action, config)
-            execute_car_charge_start(target)
+            now_ms = time.time() * 1000
+            quarter_kw = _ev_quarter_kw(action, now_ms)
+            if quarter_kw is None:
+                execute_car_charge_start(target)
+            else:
+                # Viertelstunden-Plan (siehe _attach_ev_quarter_plan): gestartet wird mit der Leistung der laufenden Viertelstunde; ist die pausiert,
+                # beginnt das Laden erst mit der naechsten aktiven Viertelstunde (apply_ev_quarter_plans im 15-Minuten-Poll).
+                hour_ms = int(now_ms) // 3600000 * 3600000
+                action["_qp"] = {"on": quarter_kw > 0, "kw": max(quarter_kw, 0.0), "logged_hour": hour_ms}
+                _append_action_log(action, f"Viertelstunden-Plan: {_quarter_plan_text(action['Quarter Plan'], hour_ms)}")
+                if quarter_kw > 0:
+                    target = quarter_kw
+                    execute_car_charge_start(target)
+                else:
+                    _append_action_log(action, "Start pausiert: die laufende Viertelstunde ist teurer, das Laden beginnt in einer günstigeren")
             print(f"[Shyft] Start ausgefuehrt fuer '{label}' (Ziel: {target} kW).")
             _note_action_outcome(label, "gestartet")
         except Exception as e:
@@ -10621,6 +10718,221 @@ def _is_ev_pv_surplus(output_row):
     return pv_gr < EV_PV_SURPLUS_PV_GR_MAX_KW and b_ev < EV_PV_SURPLUS_B_EV_MAX_KW and gr_ev < EV_PV_SURPLUS_GR_EV_MAX_KW
 
 
+# ============================================================================
+# Viertelstunden-Steuerung INNERHALB einer vom Optimierer berechneten Stunde (siehe quarter_plan.py): der Optimierer rechnet weiter stuendlich, die
+# Aktionen verteilen ihre Energie bzw. ihren Start auf die guenstigsten Viertelstunden. Je Aktionstyp per Schalter (config "quarterHourControl",
+# Standard: an) abschaltbar. Die Energie je Stunde bleibt exakt wie geplant; der Gewinn gegenueber dem Stundenmittelpreis fliesst in die Ersparnis der
+# Aktion ein (kein eigenes Feld) und steht im Log.
+# ============================================================================
+
+# Aktionstyp -> Schluessel in config["quarterHourControl"] (Spiegel von QUARTER_CONTROL_CARD_KEYS in www/app.js)
+QUARTER_CONTROL_TOGGLE_KEYS = {"Auto laden": "car_charge_start", "Warmwasser": "hot_water", "Heizung Soll-Temperatur": "heating_target_temp"}
+# Hoechstens so viele Wechsel "laedt"/"pausiert" je Stunde (schont Wallbox und Auto)
+EV_QUARTER_MAX_SWITCHES = 2
+# Ab diesem Preissprung (EUR/kWh) zwischen zwei Viertelstunden innerhalb einer Stunde teilt die Heizung die Stunde auf (siehe compute_heizung_actions)
+HEIZUNG_PRICE_JUMP_EUR = 0.04
+# Warmwasser: um hoechstens so viele Viertelstunden (15/30 Minuten) wird der Start verschoben - nie auf die letzte Viertelstunde
+DHW_MAX_START_SHIFT_QUARTERS = 2
+# Warmwasser: Verschiebung nur, wenn der Durchschnittspreis des Vorgangs dadurch um mindestens so viel sinkt (EUR/kWh) - sonst bleibt es bei der vollen Stunde
+DHW_MIN_SHIFT_GAIN_EUR = 0.002
+# Warmwasser: ueberwiegend mit PV-Strom betriebene Stunden werden nicht verschoben (PV-Eigenverbrauch geht vor dem Boersenpreis)
+DHW_SHIFT_MAX_PV_SHARE = 0.3
+
+
+def is_quarter_control_enabled(config, action_name):
+    "True, wenn fuer diesen Aktionstyp die Viertelstunden-Steuerung vorgesehen UND nicht abgeschaltet ist (Standard: an)."
+    key = QUARTER_CONTROL_TOGGLE_KEYS.get(action_name)
+    return key is not None and (config.get("quarterHourControl") or {}).get(key, True) is not False
+
+
+def _action_quarter_prices(config, start, hours):
+    "Einkaufspreise (EUR/kWh) je Viertelstunde ab start (volle Stunde) fuer 'hours' Stunden (4*hours Werte) fuer die Viertelstunden-Planung; None, wenn nicht verfuegbar."
+    try:
+        prices = compute_price_buy_quarters(config, start, hours)
+    except Exception as e:
+        print("[Shyft] Viertelstundenpreise fuer die Aktionsplanung nicht verfuegbar:", repr(e))
+        return None
+    return prices if prices and len(prices) >= 4 * hours else None
+
+
+def _hour_quarter_fractions(hour_start_ms, date_start_ms):
+    "Anteil jeder der vier Viertelstunden einer Stunde, der ab date_start_ms noch bevorsteht (1.0 = ganz, 0.0 = schon vorbei, dazwischen die angebrochene)."
+    fractions = []
+    for q in range(4):
+        quarter_start = hour_start_ms + q * QUARTER_MS
+        quarter_end = quarter_start + QUARTER_MS
+        if date_start_ms <= quarter_start:
+            fractions.append(1.0)
+        elif date_start_ms >= quarter_end:
+            fractions.append(0.0)
+        else:
+            fractions.append((quarter_end - date_start_ms) / QUARTER_MS)
+    return fractions
+
+
+def _fmt_kw(value):
+    return f"{value:.1f}".replace(".", ",")
+
+
+def _fmt_eur(value):
+    return f"{value:.2f}".replace(".", ",")
+
+
+def _clock_text(ms):
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone(get_ha_timezone()).strftime("%H:%M")
+
+
+def _quarter_plan_text(plan, hour_ms):
+    "Eine Stunde des Viertelstunden-Plans fuer das Aktions-Log: '07:00 11,0 kW | 07:15 pausiert | ...'."
+    parts = []
+    for q in range(4):
+        key = str(hour_ms + q * QUARTER_MS)
+        if key not in plan:
+            continue
+        kw = plan[key]
+        parts.append(f"{_clock_text(hour_ms + q * QUARTER_MS)} " + (f"{_fmt_kw(kw)} kW" if kw > 0 else "pausiert"))
+    return " | ".join(parts)
+
+
+def _ev_quarter_limits(config, hourly_kw):
+    """(max_kw, min_kw) fuer die Viertelstunden-Verteilung einer 'Auto laden'-Stunde: bleibt in der Phasenklasse des Stundenwerts (1-phasig bis 16 A, sonst
+    3-phasig) - so gibt es innerhalb der Stunde keinen Phasenwechsel (der braeuchte Stopp und Neustart). None, wenn die Wallbox-Grenzen nicht passen."""
+    wallbox_max = compute_wallbox_max_kw(config)
+    single_max = CHARGING_SINGLE_PHASE_MAX_AMPS * CHARGING_PHASE_VOLTAGE / 1000
+    if hourly_kw <= single_max + 1e-9:
+        max_kw, min_kw = min(single_max, wallbox_max), CHARGING_MIN_AMPS * CHARGING_PHASE_VOLTAGE / 1000
+    else:
+        max_kw, min_kw = wallbox_max, CHARGING_MIN_AMPS * 3 * CHARGING_PHASE_VOLTAGE / 1000
+    return (max_kw, min_kw) if max_kw >= min_kw else None
+
+
+def _attach_ev_quarter_plan(action, config, hour_prices, hour_start_ms, hourly_kw):
+    """Legt fuer eine Optimierer-'Auto laden'-Stunde den Viertelstunden-Plan an (action['Quarter Plan'] = {Viertelstunden-Beginn in ms: kW}): die Energie der
+    Stunde geht zuerst in die guenstigsten Viertelstunden, nur der Rest in teurere. Der Gewinn gegenueber gleichmaessiger Ladung kommt in die Ersparnis. Ohne
+    brauchbare Verteilung (z.B. zu wenig Energie fuer das Wallbox-Minimum) bleibt die Aktion unveraendert."""
+    limits = _ev_quarter_limits(config, hourly_kw)
+    if limits is None or hour_prices is None or len(hour_prices) != 4:
+        return
+    fractions = _hour_quarter_fractions(hour_start_ms, action["Date Start"])
+    powers, overflow = quarter_plan.allocate_quarters(action.get("Energy (electr)") or 0.0, hour_prices, limits[0], limits[1], fractions, EV_QUARTER_MAX_SWITCHES)
+    if powers is None or overflow > 1e-6:
+        return  # nicht sinnvoll aufteilbar bzw. passt nicht in die Stunde - dann bleibt es beim gleichmaessigen Stundenwert
+    saving = quarter_plan.flat_plan_cost(powers, hour_prices, fractions) - quarter_plan.plan_energy_cost(powers, hour_prices, fractions)
+    if saving < 1e-6 and len([p for p in powers if p > 0]) == len([f for f in fractions if f > 0]):
+        return  # alle Viertelstunden laufen ohnehin gleich - nichts zu planen
+    action["Quarter Plan"] = {str(hour_start_ms + q * QUARTER_MS): powers[q] for q in range(4) if fractions[q] > 0}
+    action["_qpSavingEur"] = round(saving, 4)
+    if saving > 0:
+        action["Savings"] = (action.get("Savings") or 0.0) + saving
+        if action.get("costsopt") is not None:
+            action["costsopt"] = action["costsopt"] - saving
+
+
+def _flat_quarter_plan(action):
+    "Gleichmaessiger Viertelstunden-Plan einer Aktion ohne eigenen Plan (Zielwert in jeder Viertelstunde ihres Zeitfensters) - zum Zusammenfuehren beim Verlaengern."
+    start, end, target = action.get("Date Start"), action.get("Date End"), action.get("Target Value")
+    if start is None or end is None or target is None:
+        return {}
+    first = int(start) // QUARTER_MS * QUARTER_MS
+    return {str(ms): float(target) for ms in range(first, int(end), QUARTER_MS) if ms + QUARTER_MS > start}
+
+
+def _merge_quarter_plans(old_plan, new_plan, now_ms):
+    "Laufende Stunde nach neuem Optimierungslauf: bis einschliesslich der aktuellen Viertelstunde gilt der bisherige Plan, danach der neue."
+    current_quarter = int(now_ms) // QUARTER_MS * QUARTER_MS
+    merged = {k: v for k, v in (old_plan or {}).items() if int(k) <= current_quarter}
+    merged.update({k: v for k, v in (new_plan or {}).items() if int(k) > current_quarter})
+    return merged or None
+
+
+def _ev_quarter_kw(action, now_ms):
+    "Geplante Leistung (kW) der laufenden Viertelstunde einer 'Auto laden'-Aktion mit Viertelstunden-Plan; None ohne Plan bzw. ohne Eintrag fuer diese Viertelstunde."
+    plan = action.get("Quarter Plan")
+    if not plan:
+        return None
+    value = plan.get(str(int(now_ms) // QUARTER_MS * QUARTER_MS))
+    return None if value is None else float(value)
+
+
+def _ev_phases(kw):
+    return compute_charging_phases_and_amps(kw)[0]
+
+
+def _apply_ev_quarter_plan(action, now_ms, config):
+    """Stellt die Wallbox einer laufenden 'Auto laden'-Aktion auf die Leistung der aktuellen Viertelstunde laut Plan: pausiert (Stopp), setzt fort (Start) oder
+    aendert die Leistung (ohne Stopp, solange die Phasenzahl gleich bleibt). Idempotent - handelt nur bei Abweichung vom zuletzt gesetzten Zustand
+    (action['_qp']), darf also oefter je Viertelstunde laufen. Jede Aenderung steht im Log der Aktion. True, wenn die Aktion geaendert wurde."""
+    state = action.get("_qp")
+    plan = action.get("Quarter Plan")
+    kw = _ev_quarter_kw(action, now_ms)
+    if kw is None:
+        if state and state.get("on") is False:
+            # Plan entfaellt (z.B. neuer Lauf ohne Plan), die Wallbox steht aber noch: mit dem Zielwert fortsetzen
+            kw = float(action.get("Target Value") or 0.0)
+            if kw <= 0:
+                return False
+        else:
+            return False
+    state = action.setdefault("_qp", {"on": True, "kw": action.get("Target Value")})
+    was_on, old_kw = state.get("on", True), state.get("kw")
+    quarter_text = _clock_text(int(now_ms) // QUARTER_MS * QUARTER_MS)
+    changed = False
+    hour_ms = int(now_ms) // 3600000 * 3600000
+    if plan and state.get("logged_hour") != hour_ms:
+        text = _quarter_plan_text(plan, hour_ms)
+        state["logged_hour"] = hour_ms
+        if text:
+            _append_action_log(action, f"Viertelstunden-Plan: {text}")
+            changed = True
+    try:
+        if kw <= 0:
+            if was_on:
+                execute_car_charge_stop()
+                state.update({"on": False, "kw": 0.0})
+                _append_action_log(action, f"Viertelstunde {quarter_text}: Laden pausiert (teurere Viertelstunde, die Energie wird auf günstigere umgelegt)")
+                changed = True
+        elif not was_on:
+            execute_car_charge_start(kw)
+            state.update({"on": True, "kw": kw})
+            _append_action_log(action, f"Viertelstunde {quarter_text}: Laden mit {_fmt_kw(kw)} kW fortgesetzt")
+            changed = True
+        elif old_kw is None or abs(old_kw - kw) > 0.05:
+            if old_kw is not None and old_kw > 0 and _ev_phases(old_kw) == _ev_phases(kw):
+                execute_car_charge_adjust_power(kw)
+            else:
+                execute_car_charge_start(kw)  # Phasenwechsel: stoppt/startet selbst (siehe needs_stop_before_phase_change)
+            state["kw"] = kw
+            _append_action_log(action, f"Viertelstunde {quarter_text}: Leistung von {_fmt_kw(old_kw or 0.0)} auf {_fmt_kw(kw)} kW geändert")
+            changed = True
+    except Exception as e:
+        print(f"[Shyft] Auto laden: Viertelstunden-Umstellung auf {kw} kW fehlgeschlagen: {e!r}")
+        _append_action_log(action, f"Viertelstunde {quarter_text}: Umstellen auf {_fmt_kw(kw)} kW fehlgeschlagen - {e}")
+        changed = True
+    if state.get("on") and kw > 0:
+        action["_evCheck"] = action.get("_evCheck") or {}
+        action["_evCheck"]["grace_until_ms"] = max(action["_evCheck"].get("grace_until_ms") or 0, now_ms + EV_CHARGE_RETRY_GRACE_SECONDS * 1000)
+    return changed
+
+
+def apply_ev_quarter_plans(config, now_ms=None):
+    "Wendet die Viertelstunden-Plaene aller laufenden, wirklich gestarteten 'Auto laden'-Aktionen an (Aufruf im 15-Minuten-Poll, siehe process_shyft_actions)."
+    if not is_action_type_enabled(config, EV_CHARGE_ACTION_NAME):
+        return
+    now_ms = now_ms if now_ms is not None else time.time() * 1000
+    for action in _read_computed_actions():
+        if action.get("Action Name") != EV_CHARGE_ACTION_NAME or action.get("_convertedToPvSurplusFallback"):
+            continue
+        if (action.get("Status") or "").lower() != "aktiv" or action.get("Execution Status") != "yes, started":
+            continue
+        if not action.get("Quarter Plan") and not (action.get("_qp") or {}).get("on") is False:
+            continue
+        try:
+            if _apply_ev_quarter_plan(action, now_ms, config):
+                _update_computed_action(action)
+        except Exception as e:
+            print("[Shyft] Auto laden: Viertelstunden-Plan konnte nicht angewendet werden:", repr(e))
+
+
 def _ev_charge_action_id(hour_start):
     return f"{EV_CHARGE_ID_PREFIX}_{int(hour_start.timestamp() * 1000)}"
 
@@ -10668,6 +10980,8 @@ def compute_ev_charge_actions(config, output_rows, input_rows, start, optimizer_
                 )
         except Exception as e:
             print("[Shyft] Praesenzprognose fuer 'Auto laden' (geplante Stunden) konnte nicht berechnet werden:", repr(e))
+
+    quarter_prices = _action_quarter_prices(config, start, row_count) if is_quarter_control_enabled(config, EV_CHARGE_ACTION_NAME) else None
 
     for i in range(row_count):
         output_row = output_rows[i]
@@ -10761,6 +11075,8 @@ def compute_ev_charge_actions(config, output_rows, input_rows, start, optimizer_
             "Optimizer Run": optimizer_run_id,
             "Execution Status": "yes, planned" if is_action_type_enabled(config, EV_CHARGE_ACTION_NAME) else "no, deactivated",
         }
+        if not pv_surplus and quarter_prices is not None:
+            _attach_ev_quarter_plan(action, config, quarter_prices[4 * i:4 * i + 4], int(hour_start.timestamp() * 1000), ev_sum)
         if pv_surplus:
             # PV Surplus/PV Sum Forecast: fuer die Zielwert-Korrektur im tatsaechlichen Startmoment
             # (siehe _apply_ev_pv_surplus_start_correction).
@@ -11015,6 +11331,13 @@ def _ev_check_computed_action(action, config, live_kw, paused_reason, now_ms, ch
     "Prueftakt fuer eine laufende Optimierer-'Auto laden'-Aktion; speichert die Aktion bei Aenderungen."
     state = action.setdefault("_evCheck", {})
     target_kw = action.get("Target Value")
+    quarter_kw = _ev_quarter_kw(action, now_ms)
+    if quarter_kw is not None:
+        # Viertelstunden-Plan: Soll ist die Leistung der laufenden Viertelstunde; in einer pausierten Viertelstunde wird nicht auf Laden geprueft
+        if quarter_kw <= 0:
+            paused_reason = paused_reason or "Viertelstunde pausiert (Viertelstunden-Plan)"
+        else:
+            target_kw = quarter_kw
     result = ev_charge_check_step(state, target_kw, live_kw, paused_reason, now_ms, action.get("Date Start"), action.get("Date End"), check_deviation, _read_mapped_raw_state(config, "wallbox_plugged"))
     for message in result["messages"]:
         _append_action_log(action, message)
@@ -11240,7 +11563,53 @@ def compute_dhw_actions(config, output_rows, input_rows, start, optimizer_run_id
         }
         result[i] = action
 
+    _apply_dhw_start_shift(config, result, output_rows, start)
     return result
+
+
+def _dhw_pv_share(output_row):
+    "Anteil des Waermepumpenstroms dieser Stunde, der direkt aus PV kommt (0..1) - ueberwiegend PV-betriebene Stunden werden nicht verschoben."
+    hp_total = _safe_float(output_row.get("HP_FH")) + _safe_float(output_row.get("HP_HW"))
+    return _safe_float(output_row.get("PV_HP")) / hp_total if hp_total > 0 else 0.0
+
+
+def _apply_dhw_start_shift(config, result, output_rows, start):
+    """Warmwasser laeuft typischerweise bis zu 60 Minuten und hat kein genaues Ende. Faellt der Preis in den ersten 15/30 Minuten staerker, als er in der Stunde
+    danach steigt, wird der Start (bei mehreren Stunden hintereinander: der des ganzen Vorgangs) um 15 bzw. 30 Minuten verschoben - sonst startet er zur vollen
+    Stunde (siehe quarter_plan.best_start_shift). Das Ende verschiebt sich mit (der Vorgang behaelt seine Dauer; eine Ueberschneidung mit der Folgestunde ist
+    unkritisch). Nie auf die letzte Viertelstunde, die laufende Stunde startet sofort. Der Preisgewinn fliesst in die Ersparnis der ersten Aktion ein."""
+    if not result or not is_quarter_control_enabled(config, DHW_ACTION_NAME):
+        return
+    prices = _action_quarter_prices(config, start, len(output_rows) + 1)
+    if prices is None:
+        return
+    runs = []
+    for i in sorted(result):
+        if runs and runs[-1][-1] == i - 1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    for run in runs:
+        if run[0] == 0:
+            continue
+        if any(_dhw_pv_share(output_rows[i]) > DHW_SHIFT_MAX_PV_SHARE for i in run):
+            continue
+        run_quarters = 4 * len(run)
+        window = prices[4 * run[0]:4 * run[0] + run_quarters + DHW_MAX_START_SHIFT_QUARTERS]
+        shift, nominal, shifted = quarter_plan.best_start_shift(window, run_quarters, DHW_MAX_START_SHIFT_QUARTERS, DHW_MIN_SHIFT_GAIN_EUR)
+        if shift <= 0:
+            continue
+        first, last = result[run[0]], result[run[-1]]
+        original_start = first["Date Start"]
+        first["Date Start"] += shift * QUARTER_MS
+        last["Date End"] += shift * QUARTER_MS
+        saving = sum(result[i].get("Energy (electr)") or 0.0 for i in run) * (nominal - shifted)
+        if saving > 0:
+            first["Savings"] = (first.get("Savings") or 0.0) + saving
+            if first.get("costsopt") is not None:
+                first["costsopt"] = first["costsopt"] - saving
+            first["_qpSavingEur"] = round(saving, 4)
+        first["Subtitle"] = f"{first.get('Subtitle', '')} | Start {_clock_text(first['Date Start'])} statt {_clock_text(original_start)} (günstigere Viertelstunden)"
 
 
 # ============================================================================
@@ -11311,47 +11680,70 @@ def compute_heizung_actions(config, output_rows, input_rows, start, optimizer_ru
     default_temp = _heizung_default_temp(config)
 
     row_count = len(output_rows)
+    # Ganze Grad, kaufmaennisch gerundet (wie der Wert, der am Geraet ankommt): so bleibt es bei wenigen, ruhigen
+    # Sollwert-Stufen, und die Aktion zeigt genau den Sollwert, der gesendet wird. Faellt der gerundete Wert auf die
+    # (ebenfalls gerundete) Standard-Temperatur, gibt es keine Aktion.
+    targets = [_round_half_up(max(target_min, min(HEIZUNG_TARGET_MAX_C, _safe_float(r.get("T_i_Target"))))) for r in output_rows]
+    quarter_prices = _action_quarter_prices(config, start, row_count) if is_quarter_control_enabled(config, HEIZUNG_ACTION_NAME) else None
     for i in range(row_count):
         output_row = output_rows[i]
         is_current_hour = (i == 0)
-
-        t_i_target = _safe_float(output_row.get("T_i_Target"))
-        # Ganze Grad, kaufmaennisch gerundet (wie der Wert, der am Geraet ankommt): so bleibt es bei wenigen, ruhigen
-        # Sollwert-Stufen, und die Aktion zeigt genau den Sollwert, der gesendet wird. Faellt der gerundete Wert auf die
-        # (ebenfalls gerundete) Standard-Temperatur, gibt es keine Aktion.
-        target_value = _round_half_up(max(target_min, min(HEIZUNG_TARGET_MAX_C, t_i_target)))
-        if target_value == default_temp:
-            continue  # Standard-Temperatur: keine Aktion noetig (siehe Docstring)
-
         hour_start = start + timedelta(hours=i)
+        hour_ms = int(hour_start.timestamp() * 1000)
         t_i = _safe_float(output_row.get("T_i"))
         hp_fh = _safe_float(output_row.get("HP_FH"))
 
-        date_start_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if is_current_hour else int(hour_start.timestamp() * 1000)
-        date_end_ms = int((hour_start + timedelta(hours=1)).timestamp() * 1000)
-        energy = hp_fh * _hour_fraction_ms(date_start_ms, date_end_ms)
-        savings, costsbase, costsopt = _action_energy_savings(energy, net_profit_base, net_profit_opt, x_sum_total)
-
-        action = {
-            "_id": _heizung_action_id(hour_start),
-            "Action Name": HEIZUNG_ACTION_NAME,
-            "Action Trigger Type": "Optimizer",
-            "Energy (electr)": energy,
-            "Start Value": t_i,
-            "Status": "aktiv" if is_current_hour else "geplant",
-            "Target Value": target_value,
-            "Savings": savings,
-            "costsbase": costsbase,
-            "costsopt": costsopt,
-            "Date Start": date_start_ms,
-            "Date End": date_end_ms,
-            "Optimizer Run": optimizer_run_id,
-            "Execution Status": "yes, planned" if is_action_type_enabled(config, HEIZUNG_ACTION_NAME) else "no, deactivated",
-            "Subtitle": f"Soll: {format(target_value, 'g').replace('.', ',')} °C ({energy:.1f} kWh elektr.)",
-        }
-        result[i] = action
+        for q_from, q_to, target_value in _heizung_segments(i, targets, quarter_prices):
+            if target_value == default_temp:
+                continue  # Standard-Temperatur: keine Aktion noetig (siehe Docstring)
+            date_start_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if (is_current_hour and q_from == 0) else hour_ms + q_from * QUARTER_MS
+            date_end_ms = hour_ms + q_to * QUARTER_MS
+            # Energie anteilig: ganze Stunde, ab Start der laufenden Stunde zeitanteilig, geteilte Stunde je nach Dauer des Abschnitts
+            energy = hp_fh * ((q_to - q_from) / 4.0 if (q_from, q_to) != (0, 4) else _hour_fraction_ms(date_start_ms, date_end_ms))
+            savings, costsbase, costsopt = _action_energy_savings(energy, net_profit_base, net_profit_opt, x_sum_total)
+            action_id = _heizung_action_id(hour_start) if q_from == 0 else f"{HEIZUNG_ID_PREFIX}_{hour_ms + q_from * QUARTER_MS}"
+            subtitle = f"Soll: {format(target_value, 'g').replace('.', ',')} °C ({energy:.1f} kWh elektr.)"
+            if (q_from, q_to) != (0, 4):
+                subtitle += f" | {_clock_text(hour_ms + q_from * QUARTER_MS)}-{_clock_text(hour_ms + q_to * QUARTER_MS)} Uhr (Preissprung innerhalb der Stunde)"
+            action = {
+                "_id": action_id,
+                "Action Name": HEIZUNG_ACTION_NAME,
+                "Action Trigger Type": "Optimizer",
+                "Energy (electr)": energy,
+                "Start Value": t_i,
+                "Status": "aktiv" if (is_current_hour and q_from == 0) else "geplant",
+                "Target Value": target_value,
+                "Savings": savings,
+                "costsbase": costsbase,
+                "costsopt": costsopt,
+                "Date Start": date_start_ms,
+                "Date End": date_end_ms,
+                "Optimizer Run": optimizer_run_id,
+                "Execution Status": "yes, planned" if is_action_type_enabled(config, HEIZUNG_ACTION_NAME) else "no, deactivated",
+                "Subtitle": subtitle,
+            }
+            result[i if q_from == 0 else (i, q_from)] = action
 
     return result
+
+
+def _heizung_segments(i, targets, quarter_prices):
+    """Abschnitte [(von_viertelstunde, bis_viertelstunde, Sollwert)] der Stunde i fuer "Heizung Soll-Temperatur". Normal ein Abschnitt mit dem Sollwert der Stunde.
+    Springt der Preis INNERHALB der Stunde um mehr als HEIZUNG_PRICE_JUMP_EUR zwischen zwei Viertelstunden (typisch bei variablen Netzentgelten, Modul 3), ist der
+    Stundenwert des Optimierers ein Mittelwert beider Preisniveaus: dann orientiert sich der Abschnitt VOR dem Sprung am Sollwert der Vorstunde (Niveau davor) und der
+    Abschnitt danach am Sollwert der Folgestunde (Niveau danach) - die Waermepumpe faehrt nicht schon vor dem Preisanstieg hoch bzw. heizt nicht nach einem Abfall zu
+    teuer weiter. Die laufende Stunde (i = 0) wird nicht geteilt."""
+    own = targets[i]
+    if i == 0 or quarter_prices is None or len(quarter_prices) < 4 * (i + 1):
+        return [(0, 4, own)]
+    jump_quarter, _ = quarter_plan.largest_price_step(quarter_prices[4 * i:4 * i + 4], HEIZUNG_PRICE_JUMP_EUR)
+    if jump_quarter is None:
+        return [(0, 4, own)]
+    before = targets[i - 1]
+    after = targets[i + 1] if i + 1 < len(targets) else own
+    if before == after:
+        return [(0, 4, before)]
+    return [(0, jump_quarter, before), (jump_quarter, 4, after)]
 
 
 # ============================================================================
@@ -12014,6 +12406,11 @@ def _reconcile_computed_actions(config, action_name, id_prefix, computed_by_hour
     now_ms = int(time.time() * 1000)
     all_actions = _read_computed_actions()
     run_ids = {f"{id_prefix}_{int((start + timedelta(hours=i)).timestamp() * 1000)}" for i in range(hour_window)}
+    # Aufgeteilte Stunden (siehe _heizung_segments): die Folgeabschnitte tragen die Viertelstunden-Beginn-ID. Die der kommenden Stunden werden wie die
+    # Stunden-IDs vollstaendig ersetzt; die der laufenden Stunde bleiben bis zu ihrem eigenen Ende bestehen (sie gehoeren zu einem schon laufenden Plan).
+    for i in range(1, hour_window):
+        for q in range(1, 4):
+            run_ids.add(f"{id_prefix}_{int((start + timedelta(hours=i)).timestamp() * 1000) + q * QUARTER_MS}")
 
     kept = [a for a in all_actions if not (a.get("Action Name") == action_name and a.get("_id") in run_ids)]
     existing_in_window = {a.get("_id"): a for a in all_actions if a.get("Action Name") == action_name and a.get("_id") in run_ids}
@@ -12055,6 +12452,13 @@ def _reconcile_computed_actions(config, action_name, id_prefix, computed_by_hour
                 kept.append(replacement)
         elif hour0_existing:
             new_target = computed_by_hour[0]["Target Value"]
+            if hour0_existing.get("Quarter Plan") or computed_by_hour[0].get("Quarter Plan"):
+                # Viertelstunden-Plan der laufenden Stunde: bis zur aktuellen Viertelstunde gilt der bisherige, danach der neue (siehe _merge_quarter_plans)
+                merged_plan = _merge_quarter_plans(hour0_existing.get("Quarter Plan"), computed_by_hour[0].get("Quarter Plan"), now_ms)
+                if merged_plan:
+                    hour0_existing["Quarter Plan"] = merged_plan
+                else:
+                    hour0_existing.pop("Quarter Plan", None)
             if hour0_existing.get("Target Value") != new_target:
                 timestamp = _local_now().strftime("%H:%M Uhr")
                 unit = TARGET_VALUE_UNIT_BY_ACTION_NAME.get(action_name, "kW")
@@ -12105,6 +12509,9 @@ def _reconcile_computed_actions(config, action_name, id_prefix, computed_by_hour
     for i in range(1, hour_window):
         if i in computed_by_hour:
             kept.append(computed_by_hour[i])
+    for key, extra_action in computed_by_hour.items():
+        if isinstance(key, tuple) and key[0] >= 1:  # Folgeabschnitt einer aufgeteilten Stunde
+            kept.append(extra_action)
 
     _write_computed_actions(kept)
     if (started_ids, ended_ids) != ids_before:
@@ -12334,8 +12741,15 @@ def _extend_into_next_hour(group, current):
     vom 15-Minuten-Poll (process_shyft_actions): beide laufen um :00 gleichzeitig - ohne dieselbe Verlaengerung im Poll beendete er (und stoppte
     damit z.B. die Wallbox) eine Aktion, die der Stundenwechsel Sekunden spaeter noch verlaengert haette."""
     next_action = _find_next_hour_action(group, current)
-    if next_action is None or next_action.get("Target Value") != current.get("Target Value"):
+    if next_action is None:
         return None
+    power_change = None
+    if next_action.get("Target Value") != current.get("Target Value"):
+        # "Auto laden": bleibt die Phasenzahl gleich, wird verlaengert und nur die Leistung angepasst - Beenden+Neustart zur vollen
+        # Stunde waere nur fuer einen Phasenwechsel noetig (siehe needs_stop_before_phase_change).
+        if not _ev_same_phase_power_change(current, next_action):
+            return None
+        power_change = (current.get("Target Value"), next_action.get("Target Value"))
     current["Date End"] = next_action.get("Date End")
     current["Energy (electr)"] = (current.get("Energy (electr)") or 0) + (next_action.get("Energy (electr)") or 0)
     # costsopt/costsbase nur summieren, wenn mindestens eine der beiden Stunden sie tatsaechlich gesetzt hatte - sonst wuerden hier faelschlich
@@ -12347,7 +12761,51 @@ def _extend_into_next_hour(group, current):
     if current.get("costsbase") is not None or next_action.get("costsbase") is not None:
         current["costsbase"] = (current.get("costsbase") or 0) + (next_action.get("costsbase") or 0)
     current["Savings"] = (current.get("Savings") or 0) + (next_action.get("Savings") or 0)
+    if current.get("Quarter Plan") or next_action.get("Quarter Plan"):
+        # Viertelstunden-Plaene beider Stunden zusammenfuehren (eine Stunde ohne Plan zaehlt als gleichmaessig mit ihrem Zielwert)
+        merged = dict(current.get("Quarter Plan") or _flat_quarter_plan(current))
+        merged.update(next_action.get("Quarter Plan") or _flat_quarter_plan(next_action))
+        current["Quarter Plan"] = merged
+        current["_qpSavingEur"] = (current.get("_qpSavingEur") or 0.0) + (next_action.get("_qpSavingEur") or 0.0)
+    if power_change is not None:
+        _apply_ev_power_change(current, *power_change)
     return next_action
+
+
+def _ev_same_phase_power_change(current, next_action):
+    """True, wenn zwei aufeinanderfolgende Optimierer-'Auto laden'-Aktionen unterschiedliche Leistung, aber dieselbe Phasenzahl haben
+    (gleiche 1-/3-phasig-Schwelle wie compute_charging_phases_and_amps/needs_stop_before_phase_change). PV-Ueberschuss-Aktionen sind
+    ausgenommen: ihre Leistung regelt die PV-Ueberschuss-Logik, nicht der Zielwert der Aktion."""
+    if current.get("Action Name") != EV_CHARGE_ACTION_NAME or next_action.get("Action Name") != EV_CHARGE_ACTION_NAME:
+        return False
+    if current.get("PV Surplus") or next_action.get("PV Surplus"):
+        return False
+    old_kw, new_kw = current.get("Target Value"), next_action.get("Target Value")
+    if not isinstance(old_kw, (int, float)) or not isinstance(new_kw, (int, float)) or old_kw <= 0 or new_kw <= 0:
+        return False
+    return compute_charging_phases_and_amps(old_kw)[0] == compute_charging_phases_and_amps(new_kw)[0]
+
+
+def _apply_ev_power_change(action, old_kw, new_kw):
+    """Stellt die laufende Wallbox bei einer ueber die Stundengrenze verlaengerten 'Auto laden'-Aktion auf die neue Leistung (ohne Stopp, Phasenzahl
+    unveraendert) und vermerkt die Aenderung im Log der Aktion. Ist die Aktion nicht wirklich gestartet (z.B. Steuerung deaktiviert), bleibt es bei
+    Zielwert und Log-Eintrag. Schlaegt das Umstellen fehl, wiederholt die Ladekontrolle den Befehl mit dem neuen Zielwert."""
+    action["Target Value"] = new_kw
+    if action.get("Quarter Plan"):
+        return  # die Leistung je Viertelstunde stellt apply_ev_quarter_plans (15-Minuten-Poll) und schreibt sie ins Log
+    note = f"Leistung von {_ev_check_kw(old_kw)} auf {_ev_check_kw(new_kw)} kW geändert (Phasenzahl unverändert, Ladevorgang läuft weiter)"
+    if action.get("Execution Status") == "yes, started":
+        try:
+            execute_car_charge_adjust_power(new_kw)
+        except Exception as e:
+            print(f"[Shyft] Auto laden: Leistungsanpassung auf {new_kw} kW fehlgeschlagen: {e!r}")
+            note += f" - Umstellen fehlgeschlagen: {e}"
+        # Ladekontrolle: kurze Einschwingzeit, damit der Leistungssprung nicht als Abweichung zaehlt
+        state = action.get("_evCheck")
+        if isinstance(state, dict):
+            state["grace_until_ms"] = time.time() * 1000 + EV_CHARGE_RETRY_GRACE_SECONDS * 1000
+            state["pending"], state["pending_n"] = None, 0
+    _append_action_log(action, note)
 
 
 # "Abgeloest" statt "beendet": Wird eine Aktion durch eine andere ihrer Familie abgeloest, die im selben Moment startet
@@ -12624,6 +13082,13 @@ def _process_shyft_actions_unlocked():
             # der naechste Poll versucht es erneut, bis der Nutzer das Geraet fixt.
             if action.get("Execution Status") != "no, error":
                 started_ids.add(action_id)
+
+    # Viertelstunden-Plaene laufender "Auto laden"-Aktionen anwenden (Pause/Fortsetzen/Leistung je Viertelstunde, siehe apply_ev_quarter_plans) - nach den
+    # Starts (handle_shyft_action_start speichert die Aktion selbst, apply_ev_quarter_plans liest den Store frisch).
+    try:
+        apply_ev_quarter_plans(config, now_ms)
+    except Exception as e:
+        print("[Shyft] Viertelstunden-Plaene konnten nicht angewendet werden:", repr(e))
 
     # Laufende Aktionen mit dem Steuerungs-Schalter abgleichen (Start/Stopp nachholen bzw. fehlgeschlagene
     # Nachhol-Versuche wiederholen, siehe reconcile_running_actions_with_toggles).
@@ -12910,7 +13375,7 @@ DEMO_DYNAMIC_SURCHARGE_CENT = 22
 
 def _overlay_live_demo_series(input_csv, start_utc):
     """Ueberschreibt im statischen Demo-input_csv die Spalten Temperature / PV_generation / p_buy
-    mit LIVE-Werten (open-meteo-Wetter + Default-m2-PV-Prognose + Awattar-Boersenpreis + fixer
+    mit LIVE-Werten (open-meteo-Wetter + Default-m2-PV-Prognose + Energy-Charts-Boersenpreis + fixer
     Anteil), damit die Dashboard-Charts im Demo-Modus zur aktuellen Jahreszeit / Boersenlage passen
     statt eine statische Sommerkurve zu zeigen. Bewusst inkonsistent zum restlichen (statischen)
     Demo-Datensatz - Nutzerwunsch. Best effort: schlaegt eine Quelle fehl, bleibt die jeweilige
@@ -13229,6 +13694,52 @@ def _sensor_history_kwh(sensor_key, start, end, config=None):
     return import_kwh, export_kwh
 
 
+def _sensor_history_slots_kwh(sensor_key, start, end, slot_minutes=15, config=None):
+    """Wie _sensor_history_kwh, aber aufgeteilt in aufeinanderfolgende Zeitfenster von slot_minutes Minuten ab start: Liste von (Bezug_kWh, Einspeisung_kWh)
+    je Fenster (mit EINEM Historie-Abruf). Grundlage der viertelstundengenauen Ist-Kosten (dynamische Tarife werden viertelstuendlich abgerechnet).
+    None ohne zugeordneten Sensor oder ohne Historie."""
+    config = config or _read_current_config()
+    entity_id = config.get("sensorMappings", {}).get(sensor_key, "")
+    if not entity_id:
+        return None
+    try:
+        unit = homeassistant_adapter.load_entity_state(entity_id).unit
+    except Exception:
+        unit = ""
+    try:
+        raw = homeassistant_adapter.load_entity_history_raw(entity_id, start, end)
+    except Exception as e:
+        print(f"[Shyft] Energie-Archiv: Historie von '{sensor_key}' konnte nicht geladen werden:", repr(e))
+        return None
+    if not raw:
+        return None
+    slot = timedelta(minutes=slot_minutes)
+    count = int(round((end - start) / slot))
+    slots = [[0.0, 0.0] for _ in range(count)]
+    for i, (last_changed, state) in enumerate(raw):
+        try:
+            kw = float(convert_to_expected_unit(sensor_key, state, unit)[0])
+        except (TypeError, ValueError):
+            continue  # "unknown"/"unavailable" etc.
+        seg_start = max(last_changed, start)
+        seg_end = min(raw[i + 1][0] if i + 1 < len(raw) else end, end)
+        for k in range(count):
+            slot_start, slot_end = start + k * slot, start + (k + 1) * slot
+            overlap = (min(seg_end, slot_end) - max(seg_start, slot_start)).total_seconds()
+            if overlap <= 0:
+                continue
+            if kw >= 0:
+                slots[k][0] += kw * overlap / 3600.0
+            else:
+                slots[k][1] += -kw * overlap / 3600.0
+    return [tuple(x) for x in slots]
+
+
+def _grid_import_export_slots_kwh(start, end, config=None):
+    "Netzbezug/-einspeisung je Viertelstunde im Intervall [start, end) aus dem Netz-Sensor, siehe _sensor_history_slots_kwh; None ohne Sensor/Historie."
+    return _sensor_history_slots_kwh("photovoltaic_powerflow_grid", start, end, 15, config)
+
+
 def _grid_import_export_kwh(start, end, config=None):
     "Netzbezug/-einspeisung (kWh) im Intervall [start, end) aus dem Netz-Sensor (photovoltaic_powerflow_grid), siehe _sensor_history_kwh - Grundlage der KOSTEN im Energie-Archiv."
     return _sensor_history_kwh("photovoltaic_powerflow_grid", start, end, config)
@@ -13389,7 +13900,8 @@ def finalize_completed_hour_periodically():
     try:
         import_kwh, export_kwh = _grid_import_export_kwh(hour_start, hour_end)
         usage_kwh = _household_usage_kwh(hour_start, hour_end)
-        energy_archive.finalize_hour(energy_archive.hour_key(hour_start), hour_end, import_kwh, export_kwh, usage_kwh)
+        price_buy, price_sell = _effective_hour_prices(_read_current_config(), hour_start, _grid_import_export_slots_kwh(hour_start, hour_end))
+        energy_archive.finalize_hour(energy_archive.hour_key(hour_start), hour_end, import_kwh, export_kwh, usage_kwh, price_buy, price_sell)
     except Exception as e:
         print("[Shyft] Energie-Archiv: Stundenabschluss fehlgeschlagen:", repr(e))
     backfill_missing_actual_hours(force=True)
@@ -13409,31 +13921,61 @@ _actual_cost_backfill_lock = threading.Lock()
 _actual_cost_backfill_last_run = 0.0
 
 
-def _historic_prices_for_hour(config, hour_start):
-    """(Einkaufspreis, Einspeisepreis) in EUR/kWh fuer eine bereits vergangene Stunde, ohne den damaligen Optimierungslauf: dynamische Tarife
-    aus der Boersenpreis-Historie (plus heutigem Tarif-Aufschlag, siehe spot_history_buy_prices), sonst aus der Tarif-Konfiguration. (None, None),
+def _historic_quarter_prices(config, hour_start):
+    """(Einkaufspreise, Einspeisepreise) in EUR/kWh je Viertelstunde (je 4 Werte) fuer eine bereits vergangene Stunde, ohne den damaligen Optimierungslauf: dynamische
+    Tarife aus der Boersenpreis-Historie (plus heutigem Tarif-Aufschlag, siehe spot_history_buy_prices), sonst aus der Tarif-Konfiguration. (None, None),
     wenn der Einkaufspreis nicht ermittelbar ist."""
     buy = None
     adder = _dynamic_tariff_adder(config)
     if adder is not None:
         spot, _ = _load_spot_history()
-        raw = spot.get(int(hour_start.timestamp() * 1000))
-        if raw is not None:
-            buy = raw + adder(hour_start)
+        start_ms = int(hour_start.timestamp() * 1000)
+        raws = [spot.get(start_ms + k * QUARTER_MS) for k in range(4)]
+        if None not in raws:
+            buy = [raw + adder(hour_start + timedelta(minutes=15 * k)) for k, raw in enumerate(raws)]
     if buy is None:
         try:
-            arr = compute_price_buy_array(config, hour_start, 1)
-            buy = arr[0] if arr else None
+            buy = compute_price_buy_quarters(config, hour_start, 1)
         except Exception as e:
             print("[Shyft] Ist-Kosten: Einkaufspreis nicht ermittelbar:", repr(e))
     if buy is None:
         return None, None
     try:
-        sell_arr = _price_sell_hourly(config, hour_start, 1)
-        sell = sell_arr[0] if sell_arr else 0.0
+        sell = _price_sell_quarters(config, hour_start, 1) or [0.0] * 4
     except Exception:
-        sell = 0.0
+        sell = [0.0] * 4
     return buy, sell
+
+
+def _historic_prices_for_hour(config, hour_start):
+    "(Einkaufspreis, Einspeisepreis) in EUR/kWh fuer eine vergangene Stunde als Durchschnitt der Viertelstundenpreise (siehe _historic_quarter_prices); (None, None), wenn nicht ermittelbar."
+    buy, sell = _historic_quarter_prices(config, hour_start)
+    if buy is None:
+        return None, None
+    return sum(buy) / 4.0, sum(sell) / 4.0
+
+
+def _quarter_weighted_price(prices, flows):
+    """Mit der jeweiligen Energie gewichteter Durchschnittspreis einer Stunde: prices = 4 Viertelstundenpreise, flows = 4 kWh-Werte (Bezug bzw. Einspeisung).
+    Ohne Energie (alles 0) der einfache Durchschnitt - der Wert ist dann ohne Wirkung auf die Kosten. Damit rechnet das Archiv (Kosten = kWh * Preis je Stunde)
+    exakt wie eine viertelstuendliche Abrechnung."""
+    total = sum(flows)
+    if total <= 1e-9:
+        return sum(prices) / len(prices)
+    return sum(p * f for p, f in zip(prices, flows)) / total
+
+
+def _effective_hour_prices(config, hour_start, grid_slots):
+    """(Einkaufspreis, Einspeisepreis) einer abgelaufenen Stunde fuer die Ist-Kosten im Archiv: Preise je Viertelstunde, gewichtet mit dem in dieser
+    Viertelstunde tatsaechlich bezogenen bzw. eingespeisten Strom (grid_slots aus _grid_import_export_slots_kwh). (None, None) ohne Preise oder ohne
+    Viertelstunden-Messwerte - der Aufrufer rechnet dann wie bisher mit dem Stundenpreis."""
+    if not grid_slots or len(grid_slots) != 4:
+        return None, None
+    buy, sell = _historic_quarter_prices(config, hour_start)
+    if buy is None:
+        return None, None
+    return (_quarter_weighted_price(buy, [s[0] for s in grid_slots]),
+            _quarter_weighted_price(sell, [s[1] for s in grid_slots]))
 
 
 def backfill_missing_actual_hours(force=False):
@@ -13467,10 +14009,11 @@ def backfill_missing_actual_hours(force=False):
             if import_kwh is None and export_kwh is None:
                 continue  # keine Netz-Sensor-Historie - nichts zu berechnen
             usage_kwh = _household_usage_kwh(hour_start, hour_end, config)
-            if energy_archive.finalize_hour(key, hour_end, import_kwh, export_kwh, usage_kwh):
+            eff_buy, eff_sell = _effective_hour_prices(config, hour_start, _grid_import_export_slots_kwh(hour_start, hour_end, config))
+            if energy_archive.finalize_hour(key, hour_end, import_kwh, export_kwh, usage_kwh, eff_buy, eff_sell):
                 written += 1
                 continue
-            price_buy, price_sell = _historic_prices_for_hour(config, hour_start)
+            price_buy, price_sell = (eff_buy, eff_sell) if eff_buy is not None else _historic_prices_for_hour(config, hour_start)
             if price_buy is None:
                 continue
             if energy_archive.record_actual_only_hour(key, import_kwh, export_kwh, usage_kwh, price_buy, price_sell):
@@ -14237,8 +14780,8 @@ def skip_hourly_optimization_if_plan_fits():
 
 
 # ============================================================================
-# Ausnahme: neue Day-ahead-Preise. Bei den dynamischen Tarifen (Awattar) kommen die Preise des Folgetags am fruehen Nachmittag. Die
-# stuendlichen Laeufe um 13:55, 14:55 und 15:55 (also rund um 14, 15 und 16 Uhr) fragen Awattar in jedem Fall neu ab (ohne Cache), sofern der
+# Ausnahme: neue Day-ahead-Preise. Bei den dynamischen Tarifen (Energy-Charts) kommen die Preise des Folgetags am fruehen Nachmittag. Die
+# stuendlichen Laeufe um 13:55, 14:55 und 15:55 (also rund um 14, 15 und 16 Uhr) fragen Energy-Charts in jedem Fall neu ab (ohne Cache), sofern der
 # letzte Optimierungslauf noch keine Preise des Folgetags kannte. Gibt es neue, wird sofort neu optimiert - auch wenn der Plan sonst noch
 # passen wuerde (siehe skip_hourly_optimization_if_plan_fits).
 # ============================================================================
@@ -14249,11 +14792,11 @@ DYNAMIC_TARIFF_MODES = ("dynamic", "dynamic_variable")
 
 
 def _record_price_horizon_used(config):
-    "Merkt sich, bis zu welcher Stunde echte Awattar-Preise im zuletzt gesendeten Optimierungslauf lagen (nur bei dynamischen Tarifen) - Grundlage fuer day_ahead_prices_newly_available."
+    "Merkt sich, bis zu welcher Stunde echte Energy-Charts-Preise im zuletzt gesendeten Optimierungslauf lagen (nur bei dynamischen Tarifen) - Grundlage fuer day_ahead_prices_newly_available."
     if (config.get("electricityTariffMode") or "fixed") not in DYNAMIC_TARIFF_MODES:
         return
     try:
-        prices = _fetch_awattar_prices()
+        prices = _fetch_spot_quarters()
         if not prices:
             return
         tmp_path = OPTIMIZATION_PRICE_STATE_PATH + ".tmp"
@@ -14265,8 +14808,8 @@ def _record_price_horizon_used(config):
 
 
 def day_ahead_prices_newly_available(config, now_local=None):
-    """True, wenn Awattar jetzt Preise des Folgetags liefert, die der letzte Optimierungslauf noch nicht kannte. Nur bei dynamischen Tarifen und nur
-    im Zeitfenster DAY_AHEAD_CHECK_WINDOW_START..END (lokale Zeit); dort wird Awattar in jedem Fall neu abgefragt (kein Cache). Bei jedem Fehler False."""
+    """True, wenn die Boerse jetzt Preise des Folgetags liefert, die der letzte Optimierungslauf noch nicht kannte. Nur bei dynamischen Tarifen und nur
+    im Zeitfenster DAY_AHEAD_CHECK_WINDOW_START..END (lokale Zeit); dort werden die Boersenpreise in jedem Fall neu abgefragt (kein Cache). Bei jedem Fehler False."""
     if (config.get("electricityTariffMode") or "fixed") not in DYNAMIC_TARIFF_MODES:
         return False
     now_local = now_local or _local_now()
@@ -14275,9 +14818,9 @@ def day_ahead_prices_newly_available(config, now_local=None):
         return False
     try:
         tomorrow_start = (now_local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        prices = _fetch_awattar_prices(force_refresh=True)
+        prices = _fetch_spot_quarters(force_refresh=True)
         if not prices:
-            print("[Shyft] Day-ahead-Abfrage: Awattar liefert keine Preise.")
+            print("[Shyft] Day-ahead-Abfrage: Energy-Charts liefert keine Preise.")
             return False
         newest = max(prices)
         try:
@@ -14286,7 +14829,7 @@ def day_ahead_prices_newly_available(config, now_local=None):
         except Exception:
             used = 0
         if newest >= int(tomorrow_start.timestamp() * 1000) and newest > used:
-            print(f"[Shyft] Neue Day-ahead-Preise von Awattar (bis {datetime.fromtimestamp(newest / 1000, tz=timezone.utc).isoformat()}).")
+            print(f"[Shyft] Neue Day-ahead-Preise von Energy-Charts (bis {datetime.fromtimestamp(newest / 1000, tz=timezone.utc).isoformat()}).")
             return True
         print("[Shyft] Day-ahead-Abfrage: noch keine neuen Preise für den Folgetag.")
     except Exception as e:
@@ -14644,8 +15187,9 @@ scheduler.add_job(sync_dashboard_chart_data_periodically, 'date', run_date=datet
 scheduler.add_job(process_shyft_actions_periodically, 'cron', minute="0,15,30,45")
 # Ankuendigung geplanter Ladevorgaenge: stuendlich pruefen, gesendet wird nur um 6 und 18 Uhr lokaler Zeit (siehe announce_planned_charges_periodically)
 scheduler.add_job(announce_planned_charges_periodically, 'cron', minute="0")
-# Allgemeiner Beenden/Starten/Verlaengern-Mechanismus zur vollen Stunde, siehe run_hourly_action_transition
-scheduler.add_job(run_hourly_action_transition_periodically, 'cron', minute="0")
+# Allgemeiner Beenden/Starten/Verlaengern-Mechanismus, siehe run_hourly_action_transition - zur vollen Stunde UND alle 15 Minuten: Aktionen mit
+# verschobenem Start/Ende (Warmwasser) und geteilte Heizungs-Stunden (Preissprung innerhalb der Stunde) beginnen/enden zu Viertelstunden
+scheduler.add_job(run_hourly_action_transition_periodically, 'cron', minute="0,15,30,45")
 scheduler.add_job(retry_failed_battery_actions_periodically, 'interval', seconds=BATTERY_ACTION_RETRY_INTERVAL_SECONDS, max_instances=1, coalesce=True)
 scheduler.add_job(check_battery_discharge_shift_watchdog_periodically, 'interval', seconds=BATTERY_WATCHDOG_INTERVAL_SECONDS, max_instances=1, coalesce=True)
 scheduler.add_job(monitor_ev_charging_periodically, 'interval', seconds=EV_CHARGE_CHECK_INTERVAL_SECONDS, max_instances=1, coalesce=True)
