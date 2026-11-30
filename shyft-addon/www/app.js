@@ -2897,28 +2897,39 @@ function buildElectricityTariffControl() {
     return wrap;
 }
 
-// Belegte Stunden (0-23) eines Zeitfensters an SEINEM Wochentag - to <= from = ueber Mitternacht,
-// wird (wie in _hour_in_ht_windows in app.py) an demselben Wochentag ausgewertet: from-24 plus 0-to.
-function htWindowHours(w) {
-    const hours = new Set();
-    if (w.to > w.from) {
-        for (let h = w.from; h < w.to; h++) hours.add(h);
+// Zeitfenster-Grenzen in Minuten seit Mitternacht. Neben from/to (volle Stunden, to bis 24) gibt es die optionalen Felder
+// fromMinute/toMinute (0/15/30/45) - aeltere Eintraege ohne sie gelten unveraendert (siehe _window_minutes in app.py).
+function htWindowStartMinutes(w) { return w.from * 60 + (w.fromMinute || 0); }
+function htWindowEndMinutes(w) { return w.to * 60 + (w.toMinute || 0); }
+
+// Belegte Viertelstunden (0-95) eines Zeitfensters an SEINEM Wochentag - to <= from = ueber Mitternacht,
+// wird (wie in _hour_in_ht_windows in app.py) an demselben Wochentag ausgewertet: from-24 Uhr plus 0-to.
+function htWindowQuarters(w) {
+    const quarters = new Set();
+    const a = htWindowStartMinutes(w), b = htWindowEndMinutes(w);
+    if (b > a) {
+        for (let m = a; m < b; m += 15) quarters.add(m / 15);
     } else {
-        for (let h = w.from; h < 24; h++) hours.add(h);
-        for (let h = 0; h < w.to; h++) hours.add(h);
+        for (let m = a; m < 1440; m += 15) quarters.add(m / 15);
+        for (let m = 0; m < b; m += 15) quarters.add(m / 15);
     }
-    return hours;
+    return quarters;
 }
 
-// Zwei Zeitfenster ueberschneiden sich, wenn sie am selben Wochentag mindestens eine Stunde gemeinsam
-// belegen (direkt aneinander anschliessende Fenster, z.B. 0-5 und 5-9, tun das nicht).
+// Zwei Zeitfenster ueberschneiden sich, wenn sie am selben Wochentag mindestens eine Viertelstunde gemeinsam
+// belegen (direkt aneinander anschliessende Fenster, z.B. 0-5 und 5-9 Uhr, tun das nicht).
 function htWindowsOverlap(a, b) {
     if (a.weekday !== b.weekday) return false;
-    const hoursA = htWindowHours(a);
-    for (const h of htWindowHours(b)) {
-        if (hoursA.has(h)) return true;
+    const quartersA = htWindowQuarters(a);
+    for (const q of htWindowQuarters(b)) {
+        if (quartersA.has(q)) return true;
     }
     return false;
+}
+
+// "6 Uhr" bzw. "6:30 Uhr" fuer eine Fensterzeit
+function htClockText(hour, minute) {
+    return minute ? `${hour}:${String(minute).padStart(2, '0')}` : String(hour);
 }
 
 const WEEKDAY_SHORT_NAMES = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
@@ -3050,29 +3061,26 @@ function buildHtWindowEditor(configKey, emptyHint, {withTariff = false} = {}) {
     const weekdayPicker = buildWeekdayMultiPicker();
     const fromSel = document.createElement('select');
     fromSel.className = 'sensorInput';
-    for (let h = 0; h < 24; h++) {
+    // Auswahl in Viertelstunden: value = Minuten seit Mitternacht (Zeitfenster sind viertelstundengenau)
+    const clockOption = (minutes) => {
         const o = document.createElement('option');
-        o.value = String(h);
-        o.textContent = h + ' Uhr';
-        fromSel.appendChild(o);
-    }
+        o.value = String(minutes);
+        o.textContent = htClockText(Math.floor(minutes / 60), minutes % 60) + ' Uhr';
+        return o;
+    };
+    for (let m = 0; m < 1440; m += 15) fromSel.appendChild(clockOption(m));
     const toSel = document.createElement('select');
     toSel.className = 'sensorInput';
-    // "bis" muss spaeter liegen als "von": die Auswahl beginnt eine Stunde nach dem Startwert (Start 6 Uhr ->
-    // bis ab 7 Uhr) und wird bei jeder Aenderung von "von" neu aufgebaut; eine bereits gewaehlte, noch gueltige
+    // "bis" muss spaeter liegen als "von": die Auswahl beginnt eine Viertelstunde nach dem Startwert (Start 6 Uhr ->
+    // bis ab 6:15 Uhr) und wird bei jeder Aenderung von "von" neu aufgebaut; eine bereits gewaehlte, noch gueltige
     // Endzeit bleibt erhalten. Fenster ueber Mitternacht gibt es damit nicht mehr - sie werden als zwei Fenster
     // (z.B. 22-24 Uhr und 0-6 Uhr des Folgetags) eingegeben.
     function refreshToOptions() {
-        const fromHour = parseInt(fromSel.value, 10);
+        const fromMinutes = parseInt(fromSel.value, 10);
         const previous = parseInt(toSel.value, 10);
         toSel.innerHTML = '';
-        for (let h = fromHour + 1; h <= 24; h++) {
-            const o = document.createElement('option');
-            o.value = String(h);
-            o.textContent = h + ' Uhr';
-            toSel.appendChild(o);
-        }
-        toSel.value = String(previous > fromHour ? previous : fromHour + 1);
+        for (let m = fromMinutes + 15; m <= 1440; m += 15) toSel.appendChild(clockOption(m));
+        toSel.value = String(previous > fromMinutes ? previous : Math.min(fromMinutes + 60, 1440));
     }
     fromSel.addEventListener('change', refreshToOptions);
     refreshToOptions();
@@ -3123,7 +3131,7 @@ function buildHtWindowEditor(configKey, emptyHint, {withTariff = false} = {}) {
 
     function describeWindowTimes(w) {
         const tariffSuffix = withTariff ? `, ${w.tariff === 'nt' ? 'NT' : 'HT'}` : '';
-        return `${w.from} - ${w.to} Uhr${tariffSuffix}`;
+        return `${htClockText(w.from, w.fromMinute || 0)} - ${htClockText(w.to, w.toMinute || 0)} Uhr${tariffSuffix}`;
     }
 
     function describeWindow(w) {
@@ -3149,7 +3157,7 @@ function buildHtWindowEditor(configKey, emptyHint, {withTariff = false} = {}) {
             byDay.get(w.weekday).push({w, idx});
         });
         for (const weekday of [...byDay.keys()].sort((a, b) => a - b)) {
-            const entries = byDay.get(weekday).sort((a, b) => a.w.from - b.w.from || a.w.to - b.w.to);
+            const entries = byDay.get(weekday).sort((a, b) => htWindowStartMinutes(a.w) - htWindowStartMinutes(b.w) || htWindowEndMinutes(a.w) - htWindowEndMinutes(b.w));
             const dayRow = document.createElement('div');
             dayRow.className = 'htWindowDay';
             const dayLabel = document.createElement('span');
@@ -3186,9 +3194,11 @@ function buildHtWindowEditor(configKey, emptyHint, {withTariff = false} = {}) {
             weekdayPicker.markMissing();
             return;
         }
-        const from = parseInt(fromSel.value, 10);
-        const to = parseInt(toSel.value, 10);
-        if (to === from) return;
+        const fromTotal = parseInt(fromSel.value, 10);
+        const toTotal = parseInt(toSel.value, 10);
+        if (toTotal === fromTotal) return;
+        const from = Math.floor(fromTotal / 60), fromMinute = fromTotal % 60;
+        const to = Math.floor(toTotal / 60), toMinute = toTotal % 60;
         let tariff = null;
         if (tariffSel) {
             if (!tariffSel.value) {
@@ -3204,6 +3214,9 @@ function buildHtWindowEditor(configKey, emptyHint, {withTariff = false} = {}) {
         // unveraendert. Alles oder nichts: ueberschneidet sich auch nur ein Tag, wird keiner hinzugefuegt.
         const newWindows = days.map(weekday => {
             const w = {weekday, from, to};
+            // Minuten nur speichern, wenn sie nicht 0 sind: ganzstuendige Fenster sehen exakt aus wie bisher (Bestandskunden/aeltere Add-on-Staende)
+            if (fromMinute) w.fromMinute = fromMinute;
+            if (toMinute) w.toMinute = toMinute;
             if (tariff) w.tariff = tariff;
             return w;
         });
