@@ -9800,8 +9800,8 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     const xLabels = tickIndices.map(i => {
         const x = (paddingLeft + (i / lastIndex) * plotWidth).toFixed(1);
         const tickDate = new Date(labels[i]);
-        // Viertelstunden-Raster (Strompreis-Chart): Ticks auf Viertelstunden zeigen die Minuten mit (14:15), volle Stunden wie bisher (14)
-        const text = tickDate.toLocaleString('de-DE', tickDate.getMinutes() ? {weekday: 'short', hour: '2-digit', minute: '2-digit'} : {weekday: 'short', hour: '2-digit'}).replace('.', '');
+        // Viertelstunden-Raster (Strompreis-Chart): Ticks mit Minuten (14:15 bzw. 14:00), stuendliche Charts wie bisher (nur die Stunde)
+        const text = tickDate.toLocaleString('de-DE', chartStepMs(labels) < 3600000 ? {weekday: 'short', hour: '2-digit', minute: '2-digit'} : {weekday: 'short', hour: '2-digit'}).replace('.', '');
         return `<text x="${x}" y="${height - 6}" fill="var(--color-text-secondary)" text-anchor="${i === lastIndex ? 'end' : 'middle'}">${text}</text>`;
     }).join('');
 
@@ -10289,8 +10289,8 @@ function buildForecastActualChartImpl(title, unit, labels, forecast, actual, {de
     const xLabels = tickIndices.map(i => {
         const x = xFor(i).toFixed(1);
         const tickDate = new Date(labels[i]);
-        // Viertelstunden-Raster (Strompreis-Chart): Ticks auf Viertelstunden zeigen die Minuten mit (14:15), volle Stunden wie bisher (14)
-        const text = tickDate.toLocaleString('de-DE', tickDate.getMinutes() ? {weekday: 'short', hour: '2-digit', minute: '2-digit'} : {weekday: 'short', hour: '2-digit'}).replace('.', '');
+        // Viertelstunden-Raster (Strompreis-Chart): Ticks mit Minuten (14:15 bzw. 14:00), stuendliche Charts wie bisher (nur die Stunde)
+        const text = tickDate.toLocaleString('de-DE', chartStepMs(labels) < 3600000 ? {weekday: 'short', hour: '2-digit', minute: '2-digit'} : {weekday: 'short', hour: '2-digit'}).replace('.', '');
         return `<text x="${x}" y="${height - 6}" fill="var(--color-text-secondary)" text-anchor="${i === lastIndex ? 'end' : 'middle'}">${text}</text>`;
     }).join('');
 
