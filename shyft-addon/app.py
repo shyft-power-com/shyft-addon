@@ -10,6 +10,7 @@ import base_case
 import ev_tiers
 import energy_archive
 import base_load
+import quarter_plan
 
 import os
 from flask import Flask, send_from_directory, jsonify, request, Response
@@ -10237,7 +10238,21 @@ def handle_shyft_action_start(action, actions_enabled, config):
     if label == "Auto laden":
         try:
             target = _apply_ev_pv_surplus_start_correction(action, config)
-            execute_car_charge_start(target)
+            now_ms = time.time() * 1000
+            quarter_kw = _ev_quarter_kw(action, now_ms)
+            if quarter_kw is None:
+                execute_car_charge_start(target)
+            else:
+                # Viertelstunden-Plan (siehe _attach_ev_quarter_plan): gestartet wird mit der Leistung der laufenden Viertelstunde; ist die pausiert,
+                # beginnt das Laden erst mit der naechsten aktiven Viertelstunde (apply_ev_quarter_plans im 15-Minuten-Poll).
+                hour_ms = int(now_ms) // 3600000 * 3600000
+                action["_qp"] = {"on": quarter_kw > 0, "kw": max(quarter_kw, 0.0), "logged_hour": hour_ms}
+                _append_action_log(action, f"Viertelstunden-Plan: {_quarter_plan_text(action['Quarter Plan'], hour_ms)}")
+                if quarter_kw > 0:
+                    target = quarter_kw
+                    execute_car_charge_start(target)
+                else:
+                    _append_action_log(action, "Start pausiert: die laufende Viertelstunde ist teurer, das Laden beginnt in einer günstigeren")
             print(f"[Shyft] Start ausgefuehrt fuer '{label}' (Ziel: {target} kW).")
             _note_action_outcome(label, "gestartet")
         except Exception as e:
@@ -10568,6 +10583,221 @@ def _is_ev_pv_surplus(output_row):
     return pv_gr < EV_PV_SURPLUS_PV_GR_MAX_KW and b_ev < EV_PV_SURPLUS_B_EV_MAX_KW and gr_ev < EV_PV_SURPLUS_GR_EV_MAX_KW
 
 
+# ============================================================================
+# Viertelstunden-Steuerung INNERHALB einer vom Optimierer berechneten Stunde (siehe quarter_plan.py): der Optimierer rechnet weiter stuendlich, die
+# Aktionen verteilen ihre Energie bzw. ihren Start auf die guenstigsten Viertelstunden. Je Aktionstyp per Schalter (config "quarterHourControl",
+# Standard: an) abschaltbar. Die Energie je Stunde bleibt exakt wie geplant; der Gewinn gegenueber dem Stundenmittelpreis fliesst in die Ersparnis der
+# Aktion ein (kein eigenes Feld) und steht im Log.
+# ============================================================================
+
+# Aktionstyp -> Schluessel in config["quarterHourControl"] (Spiegel von QUARTER_CONTROL_CARD_KEYS in www/app.js)
+QUARTER_CONTROL_TOGGLE_KEYS = {"Auto laden": "car_charge_start", "Warmwasser": "hot_water", "Heizung Soll-Temperatur": "heating_target_temp"}
+# Hoechstens so viele Wechsel "laedt"/"pausiert" je Stunde (schont Wallbox und Auto)
+EV_QUARTER_MAX_SWITCHES = 2
+# Ab diesem Preissprung (EUR/kWh) zwischen zwei Viertelstunden innerhalb einer Stunde teilt die Heizung die Stunde auf (siehe compute_heizung_actions)
+HEIZUNG_PRICE_JUMP_EUR = 0.04
+# Warmwasser: um hoechstens so viele Viertelstunden (15/30 Minuten) wird der Start verschoben - nie auf die letzte Viertelstunde
+DHW_MAX_START_SHIFT_QUARTERS = 2
+# Warmwasser: Verschiebung nur, wenn der Durchschnittspreis des Vorgangs dadurch um mindestens so viel sinkt (EUR/kWh) - sonst bleibt es bei der vollen Stunde
+DHW_MIN_SHIFT_GAIN_EUR = 0.002
+# Warmwasser: ueberwiegend mit PV-Strom betriebene Stunden werden nicht verschoben (PV-Eigenverbrauch geht vor dem Boersenpreis)
+DHW_SHIFT_MAX_PV_SHARE = 0.3
+
+
+def is_quarter_control_enabled(config, action_name):
+    "True, wenn fuer diesen Aktionstyp die Viertelstunden-Steuerung vorgesehen UND nicht abgeschaltet ist (Standard: an)."
+    key = QUARTER_CONTROL_TOGGLE_KEYS.get(action_name)
+    return key is not None and (config.get("quarterHourControl") or {}).get(key, True) is not False
+
+
+def _action_quarter_prices(config, start, hours):
+    "Einkaufspreise (EUR/kWh) je Viertelstunde ab start (volle Stunde) fuer 'hours' Stunden (4*hours Werte) fuer die Viertelstunden-Planung; None, wenn nicht verfuegbar."
+    try:
+        prices = compute_price_buy_quarters(config, start, hours)
+    except Exception as e:
+        print("[Shyft] Viertelstundenpreise fuer die Aktionsplanung nicht verfuegbar:", repr(e))
+        return None
+    return prices if prices and len(prices) >= 4 * hours else None
+
+
+def _hour_quarter_fractions(hour_start_ms, date_start_ms):
+    "Anteil jeder der vier Viertelstunden einer Stunde, der ab date_start_ms noch bevorsteht (1.0 = ganz, 0.0 = schon vorbei, dazwischen die angebrochene)."
+    fractions = []
+    for q in range(4):
+        quarter_start = hour_start_ms + q * QUARTER_MS
+        quarter_end = quarter_start + QUARTER_MS
+        if date_start_ms <= quarter_start:
+            fractions.append(1.0)
+        elif date_start_ms >= quarter_end:
+            fractions.append(0.0)
+        else:
+            fractions.append((quarter_end - date_start_ms) / QUARTER_MS)
+    return fractions
+
+
+def _fmt_kw(value):
+    return f"{value:.1f}".replace(".", ",")
+
+
+def _fmt_eur(value):
+    return f"{value:.2f}".replace(".", ",")
+
+
+def _clock_text(ms):
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone(get_ha_timezone()).strftime("%H:%M")
+
+
+def _quarter_plan_text(plan, hour_ms):
+    "Eine Stunde des Viertelstunden-Plans fuer das Aktions-Log: '07:00 11,0 kW | 07:15 pausiert | ...'."
+    parts = []
+    for q in range(4):
+        key = str(hour_ms + q * QUARTER_MS)
+        if key not in plan:
+            continue
+        kw = plan[key]
+        parts.append(f"{_clock_text(hour_ms + q * QUARTER_MS)} " + (f"{_fmt_kw(kw)} kW" if kw > 0 else "pausiert"))
+    return " | ".join(parts)
+
+
+def _ev_quarter_limits(config, hourly_kw):
+    """(max_kw, min_kw) fuer die Viertelstunden-Verteilung einer 'Auto laden'-Stunde: bleibt in der Phasenklasse des Stundenwerts (1-phasig bis 16 A, sonst
+    3-phasig) - so gibt es innerhalb der Stunde keinen Phasenwechsel (der braeuchte Stopp und Neustart). None, wenn die Wallbox-Grenzen nicht passen."""
+    wallbox_max = compute_wallbox_max_kw(config)
+    single_max = CHARGING_SINGLE_PHASE_MAX_AMPS * CHARGING_PHASE_VOLTAGE / 1000
+    if hourly_kw <= single_max + 1e-9:
+        max_kw, min_kw = min(single_max, wallbox_max), CHARGING_MIN_AMPS * CHARGING_PHASE_VOLTAGE / 1000
+    else:
+        max_kw, min_kw = wallbox_max, CHARGING_MIN_AMPS * 3 * CHARGING_PHASE_VOLTAGE / 1000
+    return (max_kw, min_kw) if max_kw >= min_kw else None
+
+
+def _attach_ev_quarter_plan(action, config, hour_prices, hour_start_ms, hourly_kw):
+    """Legt fuer eine Optimierer-'Auto laden'-Stunde den Viertelstunden-Plan an (action['Quarter Plan'] = {Viertelstunden-Beginn in ms: kW}): die Energie der
+    Stunde geht zuerst in die guenstigsten Viertelstunden, nur der Rest in teurere. Der Gewinn gegenueber gleichmaessiger Ladung kommt in die Ersparnis. Ohne
+    brauchbare Verteilung (z.B. zu wenig Energie fuer das Wallbox-Minimum) bleibt die Aktion unveraendert."""
+    limits = _ev_quarter_limits(config, hourly_kw)
+    if limits is None or hour_prices is None or len(hour_prices) != 4:
+        return
+    fractions = _hour_quarter_fractions(hour_start_ms, action["Date Start"])
+    powers, overflow = quarter_plan.allocate_quarters(action.get("Energy (electr)") or 0.0, hour_prices, limits[0], limits[1], fractions, EV_QUARTER_MAX_SWITCHES)
+    if powers is None or overflow > 1e-6:
+        return  # nicht sinnvoll aufteilbar bzw. passt nicht in die Stunde - dann bleibt es beim gleichmaessigen Stundenwert
+    saving = quarter_plan.flat_plan_cost(powers, hour_prices, fractions) - quarter_plan.plan_energy_cost(powers, hour_prices, fractions)
+    if saving < 1e-6 and len([p for p in powers if p > 0]) == len([f for f in fractions if f > 0]):
+        return  # alle Viertelstunden laufen ohnehin gleich - nichts zu planen
+    action["Quarter Plan"] = {str(hour_start_ms + q * QUARTER_MS): powers[q] for q in range(4) if fractions[q] > 0}
+    action["_qpSavingEur"] = round(saving, 4)
+    if saving > 0:
+        action["Savings"] = (action.get("Savings") or 0.0) + saving
+        if action.get("costsopt") is not None:
+            action["costsopt"] = action["costsopt"] - saving
+
+
+def _flat_quarter_plan(action):
+    "Gleichmaessiger Viertelstunden-Plan einer Aktion ohne eigenen Plan (Zielwert in jeder Viertelstunde ihres Zeitfensters) - zum Zusammenfuehren beim Verlaengern."
+    start, end, target = action.get("Date Start"), action.get("Date End"), action.get("Target Value")
+    if start is None or end is None or target is None:
+        return {}
+    first = int(start) // QUARTER_MS * QUARTER_MS
+    return {str(ms): float(target) for ms in range(first, int(end), QUARTER_MS) if ms + QUARTER_MS > start}
+
+
+def _merge_quarter_plans(old_plan, new_plan, now_ms):
+    "Laufende Stunde nach neuem Optimierungslauf: bis einschliesslich der aktuellen Viertelstunde gilt der bisherige Plan, danach der neue."
+    current_quarter = int(now_ms) // QUARTER_MS * QUARTER_MS
+    merged = {k: v for k, v in (old_plan or {}).items() if int(k) <= current_quarter}
+    merged.update({k: v for k, v in (new_plan or {}).items() if int(k) > current_quarter})
+    return merged or None
+
+
+def _ev_quarter_kw(action, now_ms):
+    "Geplante Leistung (kW) der laufenden Viertelstunde einer 'Auto laden'-Aktion mit Viertelstunden-Plan; None ohne Plan bzw. ohne Eintrag fuer diese Viertelstunde."
+    plan = action.get("Quarter Plan")
+    if not plan:
+        return None
+    value = plan.get(str(int(now_ms) // QUARTER_MS * QUARTER_MS))
+    return None if value is None else float(value)
+
+
+def _ev_phases(kw):
+    return compute_charging_phases_and_amps(kw)[0]
+
+
+def _apply_ev_quarter_plan(action, now_ms, config):
+    """Stellt die Wallbox einer laufenden 'Auto laden'-Aktion auf die Leistung der aktuellen Viertelstunde laut Plan: pausiert (Stopp), setzt fort (Start) oder
+    aendert die Leistung (ohne Stopp, solange die Phasenzahl gleich bleibt). Idempotent - handelt nur bei Abweichung vom zuletzt gesetzten Zustand
+    (action['_qp']), darf also oefter je Viertelstunde laufen. Jede Aenderung steht im Log der Aktion. True, wenn die Aktion geaendert wurde."""
+    state = action.get("_qp")
+    plan = action.get("Quarter Plan")
+    kw = _ev_quarter_kw(action, now_ms)
+    if kw is None:
+        if state and state.get("on") is False:
+            # Plan entfaellt (z.B. neuer Lauf ohne Plan), die Wallbox steht aber noch: mit dem Zielwert fortsetzen
+            kw = float(action.get("Target Value") or 0.0)
+            if kw <= 0:
+                return False
+        else:
+            return False
+    state = action.setdefault("_qp", {"on": True, "kw": action.get("Target Value")})
+    was_on, old_kw = state.get("on", True), state.get("kw")
+    quarter_text = _clock_text(int(now_ms) // QUARTER_MS * QUARTER_MS)
+    changed = False
+    hour_ms = int(now_ms) // 3600000 * 3600000
+    if plan and state.get("logged_hour") != hour_ms:
+        text = _quarter_plan_text(plan, hour_ms)
+        state["logged_hour"] = hour_ms
+        if text:
+            _append_action_log(action, f"Viertelstunden-Plan: {text}")
+            changed = True
+    try:
+        if kw <= 0:
+            if was_on:
+                execute_car_charge_stop()
+                state.update({"on": False, "kw": 0.0})
+                _append_action_log(action, f"Viertelstunde {quarter_text}: Laden pausiert (teurere Viertelstunde, die Energie wird auf günstigere umgelegt)")
+                changed = True
+        elif not was_on:
+            execute_car_charge_start(kw)
+            state.update({"on": True, "kw": kw})
+            _append_action_log(action, f"Viertelstunde {quarter_text}: Laden mit {_fmt_kw(kw)} kW fortgesetzt")
+            changed = True
+        elif old_kw is None or abs(old_kw - kw) > 0.05:
+            if old_kw is not None and old_kw > 0 and _ev_phases(old_kw) == _ev_phases(kw):
+                execute_car_charge_adjust_power(kw)
+            else:
+                execute_car_charge_start(kw)  # Phasenwechsel: stoppt/startet selbst (siehe needs_stop_before_phase_change)
+            state["kw"] = kw
+            _append_action_log(action, f"Viertelstunde {quarter_text}: Leistung von {_fmt_kw(old_kw or 0.0)} auf {_fmt_kw(kw)} kW geändert")
+            changed = True
+    except Exception as e:
+        print(f"[Shyft] Auto laden: Viertelstunden-Umstellung auf {kw} kW fehlgeschlagen: {e!r}")
+        _append_action_log(action, f"Viertelstunde {quarter_text}: Umstellen auf {_fmt_kw(kw)} kW fehlgeschlagen - {e}")
+        changed = True
+    if state.get("on") and kw > 0:
+        action["_evCheck"] = action.get("_evCheck") or {}
+        action["_evCheck"]["grace_until_ms"] = max(action["_evCheck"].get("grace_until_ms") or 0, now_ms + EV_CHARGE_RETRY_GRACE_SECONDS * 1000)
+    return changed
+
+
+def apply_ev_quarter_plans(config, now_ms=None):
+    "Wendet die Viertelstunden-Plaene aller laufenden, wirklich gestarteten 'Auto laden'-Aktionen an (Aufruf im 15-Minuten-Poll, siehe process_shyft_actions)."
+    if not is_action_type_enabled(config, EV_CHARGE_ACTION_NAME):
+        return
+    now_ms = now_ms if now_ms is not None else time.time() * 1000
+    for action in _read_computed_actions():
+        if action.get("Action Name") != EV_CHARGE_ACTION_NAME or action.get("_convertedToPvSurplusFallback"):
+            continue
+        if (action.get("Status") or "").lower() != "aktiv" or action.get("Execution Status") != "yes, started":
+            continue
+        if not action.get("Quarter Plan") and not (action.get("_qp") or {}).get("on") is False:
+            continue
+        try:
+            if _apply_ev_quarter_plan(action, now_ms, config):
+                _update_computed_action(action)
+        except Exception as e:
+            print("[Shyft] Auto laden: Viertelstunden-Plan konnte nicht angewendet werden:", repr(e))
+
+
 def _ev_charge_action_id(hour_start):
     return f"{EV_CHARGE_ID_PREFIX}_{int(hour_start.timestamp() * 1000)}"
 
@@ -10615,6 +10845,8 @@ def compute_ev_charge_actions(config, output_rows, input_rows, start, optimizer_
                 )
         except Exception as e:
             print("[Shyft] Praesenzprognose fuer 'Auto laden' (geplante Stunden) konnte nicht berechnet werden:", repr(e))
+
+    quarter_prices = _action_quarter_prices(config, start, row_count) if is_quarter_control_enabled(config, EV_CHARGE_ACTION_NAME) else None
 
     for i in range(row_count):
         output_row = output_rows[i]
@@ -10708,6 +10940,8 @@ def compute_ev_charge_actions(config, output_rows, input_rows, start, optimizer_
             "Optimizer Run": optimizer_run_id,
             "Execution Status": "yes, planned" if is_action_type_enabled(config, EV_CHARGE_ACTION_NAME) else "no, deactivated",
         }
+        if not pv_surplus and quarter_prices is not None:
+            _attach_ev_quarter_plan(action, config, quarter_prices[4 * i:4 * i + 4], int(hour_start.timestamp() * 1000), ev_sum)
         if pv_surplus:
             # PV Surplus/PV Sum Forecast: fuer die Zielwert-Korrektur im tatsaechlichen Startmoment
             # (siehe _apply_ev_pv_surplus_start_correction).
@@ -10962,6 +11196,13 @@ def _ev_check_computed_action(action, config, live_kw, paused_reason, now_ms, ch
     "Prueftakt fuer eine laufende Optimierer-'Auto laden'-Aktion; speichert die Aktion bei Aenderungen."
     state = action.setdefault("_evCheck", {})
     target_kw = action.get("Target Value")
+    quarter_kw = _ev_quarter_kw(action, now_ms)
+    if quarter_kw is not None:
+        # Viertelstunden-Plan: Soll ist die Leistung der laufenden Viertelstunde; in einer pausierten Viertelstunde wird nicht auf Laden geprueft
+        if quarter_kw <= 0:
+            paused_reason = paused_reason or "Viertelstunde pausiert (Viertelstunden-Plan)"
+        else:
+            target_kw = quarter_kw
     result = ev_charge_check_step(state, target_kw, live_kw, paused_reason, now_ms, action.get("Date Start"), action.get("Date End"), check_deviation, _read_mapped_raw_state(config, "wallbox_plugged"))
     for message in result["messages"]:
         _append_action_log(action, message)
@@ -11187,7 +11428,53 @@ def compute_dhw_actions(config, output_rows, input_rows, start, optimizer_run_id
         }
         result[i] = action
 
+    _apply_dhw_start_shift(config, result, output_rows, start)
     return result
+
+
+def _dhw_pv_share(output_row):
+    "Anteil des Waermepumpenstroms dieser Stunde, der direkt aus PV kommt (0..1) - ueberwiegend PV-betriebene Stunden werden nicht verschoben."
+    hp_total = _safe_float(output_row.get("HP_FH")) + _safe_float(output_row.get("HP_HW"))
+    return _safe_float(output_row.get("PV_HP")) / hp_total if hp_total > 0 else 0.0
+
+
+def _apply_dhw_start_shift(config, result, output_rows, start):
+    """Warmwasser laeuft typischerweise bis zu 60 Minuten und hat kein genaues Ende. Faellt der Preis in den ersten 15/30 Minuten staerker, als er in der Stunde
+    danach steigt, wird der Start (bei mehreren Stunden hintereinander: der des ganzen Vorgangs) um 15 bzw. 30 Minuten verschoben - sonst startet er zur vollen
+    Stunde (siehe quarter_plan.best_start_shift). Das Ende verschiebt sich mit (der Vorgang behaelt seine Dauer; eine Ueberschneidung mit der Folgestunde ist
+    unkritisch). Nie auf die letzte Viertelstunde, die laufende Stunde startet sofort. Der Preisgewinn fliesst in die Ersparnis der ersten Aktion ein."""
+    if not result or not is_quarter_control_enabled(config, DHW_ACTION_NAME):
+        return
+    prices = _action_quarter_prices(config, start, len(output_rows) + 1)
+    if prices is None:
+        return
+    runs = []
+    for i in sorted(result):
+        if runs and runs[-1][-1] == i - 1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    for run in runs:
+        if run[0] == 0:
+            continue
+        if any(_dhw_pv_share(output_rows[i]) > DHW_SHIFT_MAX_PV_SHARE for i in run):
+            continue
+        run_quarters = 4 * len(run)
+        window = prices[4 * run[0]:4 * run[0] + run_quarters + DHW_MAX_START_SHIFT_QUARTERS]
+        shift, nominal, shifted = quarter_plan.best_start_shift(window, run_quarters, DHW_MAX_START_SHIFT_QUARTERS, DHW_MIN_SHIFT_GAIN_EUR)
+        if shift <= 0:
+            continue
+        first, last = result[run[0]], result[run[-1]]
+        original_start = first["Date Start"]
+        first["Date Start"] += shift * QUARTER_MS
+        last["Date End"] += shift * QUARTER_MS
+        saving = sum(result[i].get("Energy (electr)") or 0.0 for i in run) * (nominal - shifted)
+        if saving > 0:
+            first["Savings"] = (first.get("Savings") or 0.0) + saving
+            if first.get("costsopt") is not None:
+                first["costsopt"] = first["costsopt"] - saving
+            first["_qpSavingEur"] = round(saving, 4)
+        first["Subtitle"] = f"{first.get('Subtitle', '')} | Start {_clock_text(first['Date Start'])} statt {_clock_text(original_start)} (günstigere Viertelstunden)"
 
 
 # ============================================================================
@@ -11258,47 +11545,70 @@ def compute_heizung_actions(config, output_rows, input_rows, start, optimizer_ru
     default_temp = _heizung_default_temp(config)
 
     row_count = len(output_rows)
+    # Ganze Grad, kaufmaennisch gerundet (wie der Wert, der am Geraet ankommt): so bleibt es bei wenigen, ruhigen
+    # Sollwert-Stufen, und die Aktion zeigt genau den Sollwert, der gesendet wird. Faellt der gerundete Wert auf die
+    # (ebenfalls gerundete) Standard-Temperatur, gibt es keine Aktion.
+    targets = [_round_half_up(max(target_min, min(HEIZUNG_TARGET_MAX_C, _safe_float(r.get("T_i_Target"))))) for r in output_rows]
+    quarter_prices = _action_quarter_prices(config, start, row_count) if is_quarter_control_enabled(config, HEIZUNG_ACTION_NAME) else None
     for i in range(row_count):
         output_row = output_rows[i]
         is_current_hour = (i == 0)
-
-        t_i_target = _safe_float(output_row.get("T_i_Target"))
-        # Ganze Grad, kaufmaennisch gerundet (wie der Wert, der am Geraet ankommt): so bleibt es bei wenigen, ruhigen
-        # Sollwert-Stufen, und die Aktion zeigt genau den Sollwert, der gesendet wird. Faellt der gerundete Wert auf die
-        # (ebenfalls gerundete) Standard-Temperatur, gibt es keine Aktion.
-        target_value = _round_half_up(max(target_min, min(HEIZUNG_TARGET_MAX_C, t_i_target)))
-        if target_value == default_temp:
-            continue  # Standard-Temperatur: keine Aktion noetig (siehe Docstring)
-
         hour_start = start + timedelta(hours=i)
+        hour_ms = int(hour_start.timestamp() * 1000)
         t_i = _safe_float(output_row.get("T_i"))
         hp_fh = _safe_float(output_row.get("HP_FH"))
 
-        date_start_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if is_current_hour else int(hour_start.timestamp() * 1000)
-        date_end_ms = int((hour_start + timedelta(hours=1)).timestamp() * 1000)
-        energy = hp_fh * _hour_fraction_ms(date_start_ms, date_end_ms)
-        savings, costsbase, costsopt = _action_energy_savings(energy, net_profit_base, net_profit_opt, x_sum_total)
-
-        action = {
-            "_id": _heizung_action_id(hour_start),
-            "Action Name": HEIZUNG_ACTION_NAME,
-            "Action Trigger Type": "Optimizer",
-            "Energy (electr)": energy,
-            "Start Value": t_i,
-            "Status": "aktiv" if is_current_hour else "geplant",
-            "Target Value": target_value,
-            "Savings": savings,
-            "costsbase": costsbase,
-            "costsopt": costsopt,
-            "Date Start": date_start_ms,
-            "Date End": date_end_ms,
-            "Optimizer Run": optimizer_run_id,
-            "Execution Status": "yes, planned" if is_action_type_enabled(config, HEIZUNG_ACTION_NAME) else "no, deactivated",
-            "Subtitle": f"Soll: {format(target_value, 'g').replace('.', ',')} °C ({energy:.1f} kWh elektr.)",
-        }
-        result[i] = action
+        for q_from, q_to, target_value in _heizung_segments(i, targets, quarter_prices):
+            if target_value == default_temp:
+                continue  # Standard-Temperatur: keine Aktion noetig (siehe Docstring)
+            date_start_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if (is_current_hour and q_from == 0) else hour_ms + q_from * QUARTER_MS
+            date_end_ms = hour_ms + q_to * QUARTER_MS
+            # Energie anteilig: ganze Stunde, ab Start der laufenden Stunde zeitanteilig, geteilte Stunde je nach Dauer des Abschnitts
+            energy = hp_fh * ((q_to - q_from) / 4.0 if (q_from, q_to) != (0, 4) else _hour_fraction_ms(date_start_ms, date_end_ms))
+            savings, costsbase, costsopt = _action_energy_savings(energy, net_profit_base, net_profit_opt, x_sum_total)
+            action_id = _heizung_action_id(hour_start) if q_from == 0 else f"{HEIZUNG_ID_PREFIX}_{hour_ms + q_from * QUARTER_MS}"
+            subtitle = f"Soll: {format(target_value, 'g').replace('.', ',')} °C ({energy:.1f} kWh elektr.)"
+            if (q_from, q_to) != (0, 4):
+                subtitle += f" | {_clock_text(hour_ms + q_from * QUARTER_MS)}-{_clock_text(hour_ms + q_to * QUARTER_MS)} Uhr (Preissprung innerhalb der Stunde)"
+            action = {
+                "_id": action_id,
+                "Action Name": HEIZUNG_ACTION_NAME,
+                "Action Trigger Type": "Optimizer",
+                "Energy (electr)": energy,
+                "Start Value": t_i,
+                "Status": "aktiv" if (is_current_hour and q_from == 0) else "geplant",
+                "Target Value": target_value,
+                "Savings": savings,
+                "costsbase": costsbase,
+                "costsopt": costsopt,
+                "Date Start": date_start_ms,
+                "Date End": date_end_ms,
+                "Optimizer Run": optimizer_run_id,
+                "Execution Status": "yes, planned" if is_action_type_enabled(config, HEIZUNG_ACTION_NAME) else "no, deactivated",
+                "Subtitle": subtitle,
+            }
+            result[i if q_from == 0 else (i, q_from)] = action
 
     return result
+
+
+def _heizung_segments(i, targets, quarter_prices):
+    """Abschnitte [(von_viertelstunde, bis_viertelstunde, Sollwert)] der Stunde i fuer "Heizung Soll-Temperatur". Normal ein Abschnitt mit dem Sollwert der Stunde.
+    Springt der Preis INNERHALB der Stunde um mehr als HEIZUNG_PRICE_JUMP_EUR zwischen zwei Viertelstunden (typisch bei variablen Netzentgelten, Modul 3), ist der
+    Stundenwert des Optimierers ein Mittelwert beider Preisniveaus: dann orientiert sich der Abschnitt VOR dem Sprung am Sollwert der Vorstunde (Niveau davor) und der
+    Abschnitt danach am Sollwert der Folgestunde (Niveau danach) - die Waermepumpe faehrt nicht schon vor dem Preisanstieg hoch bzw. heizt nicht nach einem Abfall zu
+    teuer weiter. Die laufende Stunde (i = 0) wird nicht geteilt."""
+    own = targets[i]
+    if i == 0 or quarter_prices is None or len(quarter_prices) < 4 * (i + 1):
+        return [(0, 4, own)]
+    jump_quarter, _ = quarter_plan.largest_price_step(quarter_prices[4 * i:4 * i + 4], HEIZUNG_PRICE_JUMP_EUR)
+    if jump_quarter is None:
+        return [(0, 4, own)]
+    before = targets[i - 1]
+    after = targets[i + 1] if i + 1 < len(targets) else own
+    if before == after:
+        return [(0, 4, before)]
+    return [(0, jump_quarter, before), (jump_quarter, 4, after)]
 
 
 # ============================================================================
@@ -11961,6 +12271,11 @@ def _reconcile_computed_actions(config, action_name, id_prefix, computed_by_hour
     now_ms = int(time.time() * 1000)
     all_actions = _read_computed_actions()
     run_ids = {f"{id_prefix}_{int((start + timedelta(hours=i)).timestamp() * 1000)}" for i in range(hour_window)}
+    # Aufgeteilte Stunden (siehe _heizung_segments): die Folgeabschnitte tragen die Viertelstunden-Beginn-ID. Die der kommenden Stunden werden wie die
+    # Stunden-IDs vollstaendig ersetzt; die der laufenden Stunde bleiben bis zu ihrem eigenen Ende bestehen (sie gehoeren zu einem schon laufenden Plan).
+    for i in range(1, hour_window):
+        for q in range(1, 4):
+            run_ids.add(f"{id_prefix}_{int((start + timedelta(hours=i)).timestamp() * 1000) + q * QUARTER_MS}")
 
     kept = [a for a in all_actions if not (a.get("Action Name") == action_name and a.get("_id") in run_ids)]
     existing_in_window = {a.get("_id"): a for a in all_actions if a.get("Action Name") == action_name and a.get("_id") in run_ids}
@@ -12002,6 +12317,13 @@ def _reconcile_computed_actions(config, action_name, id_prefix, computed_by_hour
                 kept.append(replacement)
         elif hour0_existing:
             new_target = computed_by_hour[0]["Target Value"]
+            if hour0_existing.get("Quarter Plan") or computed_by_hour[0].get("Quarter Plan"):
+                # Viertelstunden-Plan der laufenden Stunde: bis zur aktuellen Viertelstunde gilt der bisherige, danach der neue (siehe _merge_quarter_plans)
+                merged_plan = _merge_quarter_plans(hour0_existing.get("Quarter Plan"), computed_by_hour[0].get("Quarter Plan"), now_ms)
+                if merged_plan:
+                    hour0_existing["Quarter Plan"] = merged_plan
+                else:
+                    hour0_existing.pop("Quarter Plan", None)
             if hour0_existing.get("Target Value") != new_target:
                 timestamp = _local_now().strftime("%H:%M Uhr")
                 unit = TARGET_VALUE_UNIT_BY_ACTION_NAME.get(action_name, "kW")
@@ -12052,6 +12374,9 @@ def _reconcile_computed_actions(config, action_name, id_prefix, computed_by_hour
     for i in range(1, hour_window):
         if i in computed_by_hour:
             kept.append(computed_by_hour[i])
+    for key, extra_action in computed_by_hour.items():
+        if isinstance(key, tuple) and key[0] >= 1:  # Folgeabschnitt einer aufgeteilten Stunde
+            kept.append(extra_action)
 
     _write_computed_actions(kept)
     if (started_ids, ended_ids) != ids_before:
@@ -12301,6 +12626,12 @@ def _extend_into_next_hour(group, current):
     if current.get("costsbase") is not None or next_action.get("costsbase") is not None:
         current["costsbase"] = (current.get("costsbase") or 0) + (next_action.get("costsbase") or 0)
     current["Savings"] = (current.get("Savings") or 0) + (next_action.get("Savings") or 0)
+    if current.get("Quarter Plan") or next_action.get("Quarter Plan"):
+        # Viertelstunden-Plaene beider Stunden zusammenfuehren (eine Stunde ohne Plan zaehlt als gleichmaessig mit ihrem Zielwert)
+        merged = dict(current.get("Quarter Plan") or _flat_quarter_plan(current))
+        merged.update(next_action.get("Quarter Plan") or _flat_quarter_plan(next_action))
+        current["Quarter Plan"] = merged
+        current["_qpSavingEur"] = (current.get("_qpSavingEur") or 0.0) + (next_action.get("_qpSavingEur") or 0.0)
     if power_change is not None:
         _apply_ev_power_change(current, *power_change)
     return next_action
@@ -12325,6 +12656,8 @@ def _apply_ev_power_change(action, old_kw, new_kw):
     unveraendert) und vermerkt die Aenderung im Log der Aktion. Ist die Aktion nicht wirklich gestartet (z.B. Steuerung deaktiviert), bleibt es bei
     Zielwert und Log-Eintrag. Schlaegt das Umstellen fehl, wiederholt die Ladekontrolle den Befehl mit dem neuen Zielwert."""
     action["Target Value"] = new_kw
+    if action.get("Quarter Plan"):
+        return  # die Leistung je Viertelstunde stellt apply_ev_quarter_plans (15-Minuten-Poll) und schreibt sie ins Log
     note = f"Leistung von {_ev_check_kw(old_kw)} auf {_ev_check_kw(new_kw)} kW geändert (Phasenzahl unverändert, Ladevorgang läuft weiter)"
     if action.get("Execution Status") == "yes, started":
         try:
@@ -12614,6 +12947,13 @@ def _process_shyft_actions_unlocked():
             # der naechste Poll versucht es erneut, bis der Nutzer das Geraet fixt.
             if action.get("Execution Status") != "no, error":
                 started_ids.add(action_id)
+
+    # Viertelstunden-Plaene laufender "Auto laden"-Aktionen anwenden (Pause/Fortsetzen/Leistung je Viertelstunde, siehe apply_ev_quarter_plans) - nach den
+    # Starts (handle_shyft_action_start speichert die Aktion selbst, apply_ev_quarter_plans liest den Store frisch).
+    try:
+        apply_ev_quarter_plans(config, now_ms)
+    except Exception as e:
+        print("[Shyft] Viertelstunden-Plaene konnten nicht angewendet werden:", repr(e))
 
     # Laufende Aktionen mit dem Steuerungs-Schalter abgleichen (Start/Stopp nachholen bzw. fehlgeschlagene
     # Nachhol-Versuche wiederholen, siehe reconcile_running_actions_with_toggles).
@@ -14712,8 +15052,9 @@ scheduler.add_job(sync_dashboard_chart_data_periodically, 'date', run_date=datet
 scheduler.add_job(process_shyft_actions_periodically, 'cron', minute="0,15,30,45")
 # Ankuendigung geplanter Ladevorgaenge: stuendlich pruefen, gesendet wird nur um 6 und 18 Uhr lokaler Zeit (siehe announce_planned_charges_periodically)
 scheduler.add_job(announce_planned_charges_periodically, 'cron', minute="0")
-# Allgemeiner Beenden/Starten/Verlaengern-Mechanismus zur vollen Stunde, siehe run_hourly_action_transition
-scheduler.add_job(run_hourly_action_transition_periodically, 'cron', minute="0")
+# Allgemeiner Beenden/Starten/Verlaengern-Mechanismus, siehe run_hourly_action_transition - zur vollen Stunde UND alle 15 Minuten: Aktionen mit
+# verschobenem Start/Ende (Warmwasser) und geteilte Heizungs-Stunden (Preissprung innerhalb der Stunde) beginnen/enden zu Viertelstunden
+scheduler.add_job(run_hourly_action_transition_periodically, 'cron', minute="0,15,30,45")
 scheduler.add_job(retry_failed_battery_actions_periodically, 'interval', seconds=BATTERY_ACTION_RETRY_INTERVAL_SECONDS, max_instances=1, coalesce=True)
 scheduler.add_job(check_battery_discharge_shift_watchdog_periodically, 'interval', seconds=BATTERY_WATCHDOG_INTERVAL_SECONDS, max_instances=1, coalesce=True)
 scheduler.add_job(monitor_ev_charging_periodically, 'interval', seconds=EV_CHARGE_CHECK_INTERVAL_SECONDS, max_instances=1, coalesce=True)
