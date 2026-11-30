@@ -816,7 +816,7 @@ _last_site_data_submit = {"at": None}
 #   - "fixed":            ein fester Arbeitspreis (electricityFixedCent) fuer jede Stunde
 #   - "ht_nt":            Hoch-/Niedertarif - electricityHtCent in den electricityHtWindows-
 #                         Zeitfenstern (Wochentag + Stundenfenster, LOKALE Zeit), sonst electricityNtCent
-#   - "dynamic":          EPEX-Day-Ahead-Boersenpreis (Awattar-API, brutto) + fester Aufschlag
+#   - "dynamic":          EPEX-Day-Ahead-Boersenpreis (Energy-Charts-API, brutto) + fester Aufschlag
 #                         (electricityDynamicSurchargeCent) - deckt Netzentgelt/Abgaben/Steuer/Marge
 #                         zusammen als ein Wert ab ("Dynamischer Tarif + fixe Netzentgelte")
 #   - "dynamic_variable": §14a-Modul-3 ("Dynamischer Tarif + variable Netzentgelte") - EPEX-
@@ -832,69 +832,92 @@ _last_site_data_submit = {"at": None}
 # staticConfig-Wert "Electricity Price Buy" bleibt unangetastet, bis der Server umgestellt ist.
 # ============================================================================
 
-AWATTAR_URL = "https://api.awattar.de/v1/marketdata"
-AWATTAR_CACHE_PATH = "/data/awattar_cache.json"
-AWATTAR_CACHE_TTL_SECONDS = 1800  # halbstuendlich frisch holen reicht (Day-Ahead aendert sich nur 1x/Tag)
-# Wie viele Kalendertage rueckwaerts nach einem echten Awattar-Preis fuer dieselbe Uhrzeit gesucht
+# Boersenpreise: Energy-Charts (Fraunhofer ISE, Daten der Bundesnetzagentur | SMARD.de, CC BY 4.0) liefern den EPEX-Day-Ahead-Preis seit der
+# Umstellung des Marktes in VIERTELSTUNDEN-Aufloesung (netto, EUR/MWh). Der Optimierer rechnet weiter stuendlich: der Stundenpreis ist der
+# Durchschnitt der vier Viertelstundenpreise (_quarters_to_hourly). Die Quelle wird im Dashboard unten genannt (SPOT_PRICE_SOURCE_TEXT).
+ENERGY_CHARTS_URL = "https://api.energy-charts.info/price"
+ENERGY_CHARTS_BIDDING_ZONE = "DE-LU"
+SPOT_PRICE_SOURCE_TEXT = "Börsenpreise: Energy-Charts (Fraunhofer ISE), Datenquelle Bundesnetzagentur | SMARD.de, CC BY 4.0"
+SPOT_CACHE_PATH = "/data/energy_charts_cache.json"
+SPOT_CACHE_TTL_SECONDS = 1800  # halbstuendlich frisch holen reicht (Day-Ahead aendert sich nur 1x/Tag)
+QUARTER_MS = 15 * 60 * 1000
+# Wie viele Kalendertage rueckwaerts nach einem echten Boersenpreis fuer dieselbe Uhrzeit gesucht
 # wird, wenn eine Stunde jenseits des veroeffentlichten Fensters liegt (siehe compute_price_buy_array,
 # Modi "dynamic"/"dynamic_variable"). Deckt den vollen 72h-Standardhorizont (optimizer_period=48 + 24)
 # ab, selbst wenn der naechste Tag noch nicht veroeffentlicht ist.
 PRICE_FALLBACK_MAX_DAYS_BACK = 8
-# Awattar liefert den Marktpreis netto (EUR/MWh) - dieselbe 19%-Aufschlagsrechnung, mit der
-# _fetch_awattar_prices daraus einen Brutto-Preis (EUR/kWh) macht, braucht electricity_price_preview
+# Die Boerse liefert den Marktpreis netto (EUR/MWh) - dieselbe 19%-Aufschlagsrechnung, mit der
+# _fetch_spot_quarters daraus einen Brutto-Preis (EUR/kWh) macht, braucht electricity_price_preview
 # umgekehrt (Brutto -> Netto), um beide Werte in der Pruefzeile anzuzeigen (siehe Nutzer-Vorgabe:
 # andere Anbieter wie Tibber zeigen ihren "Spotpreis" netto, ein reiner Brutto-Vergleich fuehrte
 # sonst zu einer scheinbar viel zu grossen, unerklaerten Differenz).
-AWATTAR_VAT_FACTOR = 1.19
+SPOT_VAT_FACTOR = 1.19
 
 
-def _fetch_awattar_prices(force_refresh=False):
-    """{hour_start_epoch_ms: EUR/kWh} des aktuell von Awattar veroeffentlichten Fensters (heute +,
-    ab ~13 Uhr, morgen). Brutto (Awattar liefert EUR/MWh netto -> *1.19/1000). Mit Datei-Cache
-    (AWATTAR_CACHE_TTL_SECONDS), damit der stuendliche sync_site_data die API nicht bei jedem Lauf
-    trifft - force_refresh=True umgeht den Cache und fragt Awattar in jedem Fall neu (siehe
-    day_ahead_prices_newly_available). Rueckgabe {} bei Fehler/leer - der Aufrufer faellt dann auf den
-    letzten bekannten Wert bzw. gar keinen p_buy_addon-Send zurueck."""
+def _parse_energy_charts_prices(body):
+    """{quarter_start_epoch_ms: EUR/kWh brutto} aus der JSON-Antwort von Energy-Charts (unix_seconds + price in EUR/MWh netto).
+    Luecken (price null) werden ausgelassen."""
+    prices = {}
+    seconds, values = (body or {}).get("unix_seconds") or [], (body or {}).get("price") or []
+    for ts, value in zip(seconds, values):
+        if value is None:
+            continue
+        try:
+            prices[int(ts) * 1000] = round(float(value) / 1000.0 * SPOT_VAT_FACTOR, 5)
+        except (TypeError, ValueError):
+            continue
+    return prices
+
+
+def _request_energy_charts(start_date, end_date):
+    """Ruft Energy-Charts fuer den Datumsbereich (date, lokale Tage Europe/Berlin laut API) ab und gibt {quarter_start_epoch_ms: EUR/kWh brutto}
+    zurueck. Wirft bei Netz-/HTTP-Fehlern."""
+    resp = requests.get(ENERGY_CHARTS_URL, params={"bzn": ENERGY_CHARTS_BIDDING_ZONE, "start": start_date.isoformat(), "end": end_date.isoformat()}, timeout=25)
+    resp.raise_for_status()
+    return _parse_energy_charts_prices(resp.json())
+
+
+def _quarters_to_hourly(quarters):
+    """{hour_start_epoch_ms: Mittelwert} aus {quarter_start_epoch_ms: Preis} - nur Stunden, fuer die alle vier Viertelstunden vorliegen
+    (der Stundenpreis ist der Durchschnitt der 15-Minuten-Preise)."""
+    by_hour = {}
+    for ts, price in quarters.items():
+        by_hour.setdefault(ts - ts % 3600000, {})[ts] = price
+    return {hour: round(sum(q.values()) / 4.0, 5) for hour, q in by_hour.items() if len(q) == 4}
+
+
+def _fetch_spot_quarters(force_refresh=False):
+    """{quarter_start_epoch_ms: EUR/kWh} (brutto) des aktuell veroeffentlichten Fensters (gestern bis zum letzten veroeffentlichten Tag, ab ~13 Uhr
+    inkl. morgen) von Energy-Charts. Mit Datei-Cache (SPOT_CACHE_TTL_SECONDS), damit der stuendliche sync_site_data die API nicht bei jedem Lauf
+    trifft - force_refresh=True umgeht den Cache und fragt in jedem Fall neu (siehe day_ahead_prices_newly_available). Bei einem Abruffehler
+    werden die letzten echten (schon etwas aelteren) Daten weiterverwendet, sonst {} - der Aufrufer meldet dann "Strompreis fehlt"."""
     try:
-        with open(AWATTAR_CACHE_PATH, "r") as f:
+        with open(SPOT_CACHE_PATH, "r") as f:
             cached = json.load(f)
     except Exception:
         cached = None
-    if not force_refresh and cached and time.time() - cached.get("fetched_at", 0) < AWATTAR_CACHE_TTL_SECONDS and cached.get("prices"):
+    if not force_refresh and cached and time.time() - cached.get("fetched_at", 0) < SPOT_CACHE_TTL_SECONDS and cached.get("prices"):
         return {int(k): v for k, v in cached["prices"].items()}
     try:
-        # Ohne start/end liefert Awattar nur die naechsten 24 h ab der aktuellen Stunde - obwohl ab
-        # dem Nachmittag der komplette Folgetag (bis 24 Uhr) veroeffentlicht ist. Deshalb explizit
-        # anfragen: 24 h zurueck (fuer den Tage-zurueck-Fallback) bis 72 h voraus (Awattar liefert
-        # nur, was schon veroeffentlicht ist).
-        hour_ms = int(time.time() // 3600) * 3600 * 1000
-        resp = requests.get(AWATTAR_URL, params={"start": hour_ms - 24 * 3600 * 1000, "end": hour_ms + 72 * 3600 * 1000}, timeout=20)
-        resp.raise_for_status()
-        rows = resp.json().get("data", [])
+        today = _local_now().date()
+        prices = _request_energy_charts(today - timedelta(days=1), today + timedelta(days=3))
     except Exception as e:
-        print("[Shyft] Awattar-Preise konnten nicht geladen werden:", repr(e))
-        # Lieber die letzten echten (wenn auch schon etwas aelteren) Marktdaten weiterverwenden als
-        # komplett leer zurueckzugeben - sonst liefert compute_price_buy_array bei einem einzelnen
-        # verpassten Abruf sofort None, und p_buy_addon wird fuer diesen stuendlichen Sync gar nicht
-        # erst an den Server gesendet (der dort zuletzt gespeicherte Preis friert dann bis zum
-        # naechsten erfolgreichen Sync ein).
+        print("[Shyft] Boersenpreise (Energy-Charts) konnten nicht geladen werden:", repr(e))
         if cached and cached.get("prices"):
             return {int(k): v for k, v in cached["prices"].items()}
         return {}
-    prices = {}
-    for row in rows:
-        try:
-            # EUR/MWh netto -> EUR/kWh brutto (19% USt)
-            prices[int(row["start_timestamp"])] = round(float(row["marketprice"]) / 1000.0 * AWATTAR_VAT_FACTOR, 5)
-        except (KeyError, TypeError, ValueError):
-            continue
     if prices:
         try:
-            with open(AWATTAR_CACHE_PATH, "w") as f:
+            with open(SPOT_CACHE_PATH, "w") as f:
                 json.dump({"fetched_at": time.time(), "prices": {str(k): v for k, v in prices.items()}}, f)
         except Exception as e:
-            print("[Shyft] Awattar-Cache konnte nicht geschrieben werden:", repr(e))
+            print("[Shyft] Boersenpreis-Cache konnte nicht geschrieben werden:", repr(e))
     return prices
+
+
+def _fetch_spot_prices(force_refresh=False):
+    "{hour_start_epoch_ms: EUR/kWh brutto}: Durchschnitt der Viertelstundenpreise je vollstaendiger Stunde (siehe _fetch_spot_quarters/_quarters_to_hourly). {} bei Fehler/leer."
+    return _quarters_to_hourly(_fetch_spot_quarters(force_refresh))
 
 
 BUBBLE_PRICE_PREDICTION_CACHE_PATH = "/data/bubble_price_prediction_cache.json"
@@ -933,7 +956,7 @@ def _request_bubble_price_prediction():
     echtem Marktpreis oder None) zurueck (({}, None) ohne Zugangstoken/Nutzer). Bevorzugt das rohe energyforecast-JSON (api_body, enthaelt price_origin), sonst
     Datetime Array + Price (text) ohne Marktgrenze. Wirft bei Fehlern."""
     if is_demo_mode():
-        return {}, None  # Demo-Modus: nie Bubble aufrufen (Dashboard nutzt dann die Live-Awattar-Preise)
+        return {}, None  # Demo-Modus: nie Bubble aufrufen (Dashboard nutzt dann die Live-Energy-Charts-Preise)
     user_id = extract_shyft_user_id(shyft_adapter.bubble_token)
     if not user_id:
         return {}, None
@@ -1006,11 +1029,11 @@ def _fetch_bubble_price_prediction():
     """{hour_start_epoch_ms: EUR/kWh netto} aus Bubbles eigener Strompreisprognose (Antwortfeld
     "price_prediction" von provide_input_output_csv - "Datetime Array" (Unix-ms, stuendlich) +
     "Price (text)", komma-dezimal ';'-getrennt, reiner Boersenpreis netto). Deckt laut Test einen
-    mehrtaegigen Horizont ab (~4-5 Tage), im Gegensatz zu Awattars eigenem Fenster (i.d.R. nur
+    mehrtaegigen Horizont ab (~4-5 Tage), im Gegensatz zu der Boerse eigenem Fenster (i.d.R. nur
     heute+morgen) - dient compute_price_buy_array als besserer Fallback fuer Stunden, die (noch)
-    nicht im echten Awattar-Fenster liegen, statt ein aelteres Tagesprofil wiederzuverwenden.
+    nicht im echten Energy-Charts-Fenster liegen, statt ein aelteres Tagesprofil wiederzuverwenden.
 
-    Gleiches Datei-Cache-Muster wie _fetch_awattar_prices (return {} bei Fehler/leer, faellt bei
+    Gleiches Datei-Cache-Muster wie _fetch_spot_prices (return {} bei Fehler/leer, faellt bei
     einem fehlgeschlagenen Abruf auf den letzten Cache-Stand zurueck) - sonst wuerde jeder
     sync_site_data-Lauf einen vollen provide_input_output_csv-Request (inkl. Optimizer-CSV) ausloesen,
     nur um den Preis-Teil der Antwort zu nutzen. Neu geholt wird zweimal taeglich kurz nach Bubbles Aktualisierung
@@ -1051,7 +1074,7 @@ def _bubble_last_market_hour():
 # - Bubbles Reihe enthaelt dort selbst noch echte Preise (price_origin "market", Bubble-Lauf nach der Veroeffentlichung gegen 13 Uhr): die Prognose beginnt
 #   in der Stunde danach und ist nicht an den letzten echten Preis angebunden. Aufschlag = letzter echter Preis minus Prognose der ersten Folgestunde minus
 #   BUBBLE_MIDNIGHT_STEP_EUR (der uebliche Preisrueckgang um Mitternacht gehoert nicht zum Niveaufehler), der Preis laeuft also ohne Sprung weiter.
-# - Awattar ist weiter als Bubbles echte Preise (oder Bubble liefert kein price_origin): Aufschlag = letzter Awattar-Preis minus Bubble-Prognose fuer genau
+# - Energy-Charts ist weiter als Bubbles echte Preise (oder Bubble liefert kein price_origin): Aufschlag = letzter Energy-Charts-Preis minus Bubble-Prognose fuer genau
 #   diese Stunde (der Prognosefehler).
 BUBBLE_BIAS_MELT_PER_HOUR_EUR = 0.0  # Abschmelzen der Differenz je Stunde (EUR/kWh netto); 0 = Differenz bleibt ueber den ganzen Zeitraum bestehen
 # Mittlerer Preisrueckgang von 23 auf 0 Uhr (echte Preise, 660 Tage: im Mittel 0,49 ct, Median 0,37 ct; seit August 2026 0,88 ct, Winter 25/26 0,26 ct, netto).
@@ -1068,14 +1091,14 @@ def _bubble_bias(by_hour, bubble_by_hour):
         last = market_end
         compare_hour = last + timedelta(hours=1)
         compare_label = "erste Prognosestunde"
-        actual_net = by_hour[last] / AWATTAR_VAT_FACTOR if last in by_hour else bubble_by_hour.get(last)
+        actual_net = by_hour[last] / SPOT_VAT_FACTOR if last in by_hour else bubble_by_hour.get(last)
         if actual_net is not None:
             actual_net -= BUBBLE_MIDNIGHT_STEP_EUR  # Vergleichswert ohne den ueblichen Rueckgang ueber Mitternacht
     elif by_hour:
         last = max(by_hour)
         compare_hour = last
         compare_label = "Prognose fuer diese Stunde"
-        actual_net = by_hour[last] / AWATTAR_VAT_FACTOR
+        actual_net = by_hour[last] / SPOT_VAT_FACTOR
     else:
         return None
     forecast_net = bubble_by_hour.get(compare_hour)
@@ -1129,16 +1152,16 @@ def _forecast_markup_gross(h, seam):
 
 
 def _resolve_fallback_price(h, by_hour, bubble_by_hour, bias=None, markup=False):
-    """Brutto-Preis (EUR/kWh) fuer eine Stunde jenseits des echten Awattar-Fensters: zuerst Bubbles
+    """Brutto-Preis (EUR/kWh) fuer eine Stunde jenseits des echten Energy-Charts-Fensters: zuerst Bubbles
     eigene Strompreisprognose (_fetch_bubble_price_prediction, netto -> brutto konvertiert - deckt
     i.d.R. den gesamten Optimierungszeitraum ab; mit Niveaukorrektur um den Fehler am Ende der
     echten Preise, siehe _bubble_bias), sonst als letzter Rueckfall ein echter
-    Awattar-Preis derselben Uhrzeit bis zu PRICE_FALLBACK_MAX_DAYS_BACK Tage zurueck. None, wenn
+    Energy-Charts-Preis derselben Uhrzeit bis zu PRICE_FALLBACK_MAX_DAYS_BACK Tage zurueck. None, wenn
     beides fehlschlaegt - der Aufrufer faellt dann selbst auf den zuletzt aufgeloesten Wert zurueck.
     markup=True (Einkaufspreis): zusaetzlich der mit dem Vorlauf wachsende Sicherheitsaufschlag (FORECAST_MARKUP_POINTS)."""
     bubble_price = bubble_by_hour.get(h)
     if bubble_price is not None:
-        price = (bubble_price + _bubble_bias_offset(h, bias)) * AWATTAR_VAT_FACTOR
+        price = (bubble_price + _bubble_bias_offset(h, bias)) * SPOT_VAT_FACTOR
         if markup:
             seam = bias[0] if bias else (max(by_hour) if by_hour else None)
             price += _forecast_markup_gross(h, seam)
@@ -1171,30 +1194,64 @@ def _netzentgelt_tariff_for_hour(local_dt, windows, quarters):
     return "standard"
 
 
+def _window_minutes(window):
+    "(von, bis) eines Zeitfensters in Minuten seit Mitternacht. Neben from/to (volle Stunden, 'to' bis 24) gibt es die optionalen Felder fromMinute/toMinute (0/15/30/45, Standard 0) - aeltere Konfigurationen ohne sie gelten unveraendert."
+    a = int(window["from"]) * 60 + int(window.get("fromMinute") or 0)
+    b = int(window["to"]) * 60 + int(window.get("toMinute") or 0)
+    return a, b
+
+
 def _hour_in_ht_windows(local_dt, windows):
-    "True, wenn local_dt (lokale Zeit) in einem der HT-Zeitfenster liegt. Fenster: {weekday 0=Mo, from 0-23, to 1-24}; to<=from = ueber Mitternacht."
-    wd, hour = local_dt.weekday(), local_dt.hour
+    """True, wenn local_dt (lokale Zeit, Stunde UND Minute) in einem der Zeitfenster liegt. Fenster: {weekday 0=Mo, from 0-23, to 1-24, optional fromMinute/toMinute};
+    to<=from = ueber Mitternacht. Fuer eine Viertelstunde wird deren Beginn geprueft - die Fenster sind viertelstundengenau, damit ist das exakt."""
+    wd, minute_of_day = local_dt.weekday(), local_dt.hour * 60 + local_dt.minute
     for w in windows or []:
         try:
             if int(w["weekday"]) != wd:
                 continue
-            a, b = int(w["from"]), int(w["to"])
+            a, b = _window_minutes(w)
         except (KeyError, TypeError, ValueError):
             continue
         if b > a:
-            if a <= hour < b:
+            if a <= minute_of_day < b:
                 return True
         else:  # Wrap ueber Mitternacht, z.B. 22 -> 6
-            if hour >= a or hour < b:
+            if minute_of_day >= a or minute_of_day < b:
                 return True
     return False
 
 
-def compute_price_buy_array(config, base_time_utc, hours):
-    """Stuendlicher Einkaufspreis (EUR/kWh) ab base_time_utc fuer 'hours' Stunden - je nach
-    electricityTariffMode. None, wenn der gewaehlte Modus nicht ausreichend konfiguriert ist
-    (dann sendet sync_site_data kein p_buy_addon und der Server nutzt weiter seinen eigenen Preis)."""
+def _hour_floor_utc(dt):
+    return dt.replace(minute=0, second=0, microsecond=0)
+
+
+def _spot_by_hour_and_quarter():
+    """(by_hour, by_quarter, bubble_by_hour): echte Boersenpreise je Stunde (UTC, Mittel der vier Viertelstunden) und je Viertelstunde (UTC datetime) sowie
+    Bubbles Prognose je Stunde (netto) - die Grundlage fuer Einkaufs- und Verkaufspreis. by_hour/by_quarter leer, wenn keine Boersenpreise vorliegen."""
+    quarters = _fetch_spot_quarters()
+    by_quarter = {datetime.fromtimestamp(ts / 1000, tz=timezone.utc): price for ts, price in quarters.items()}
+    by_hour = {datetime.fromtimestamp(ts / 1000, tz=timezone.utc): price for ts, price in _quarters_to_hourly(quarters).items()}
+    bubble_by_hour = {}
+    for ts_ms, price in _fetch_bubble_price_prediction().items():
+        bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
+    return by_hour, by_quarter, bubble_by_hour
+
+
+def _average_quarters_to_hours(quarter_values):
+    "Stundenwerte (Durchschnitt je vier aufeinanderfolgende Viertelstunden) aus einer Viertelstunden-Liste; None bleibt None."
+    if quarter_values is None:
+        return None
+    return [round(sum(quarter_values[i:i + 4]) / 4.0, 5) for i in range(0, len(quarter_values) - len(quarter_values) % 4, 4)]
+
+
+def compute_price_buy_quarters(config, base_time_utc, hours):
+    """Einkaufspreis (EUR/kWh) je VIERTELSTUNDE ab base_time_utc (volle Stunde) fuer 'hours' Stunden (also 4*hours Werte) - je nach electricityTariffMode.
+    None, wenn der gewaehlte Modus nicht ausreichend konfiguriert ist (dann sendet sync_site_data kein p_buy_addon und der Server nutzt weiter seinen
+    eigenen Preis). Fenster (HT/NT, Modul 3) gelten viertelstundengenau, Boersenpreise kommen in 15-Minuten-Aufloesung; jenseits des veroeffentlichten
+    Fensters gilt Bubbles Stundenprognose gleichmaessig fuer alle vier Viertelstunden."""
     mode = config.get("electricityTariffMode") or "fixed"
+    base = _hour_floor_utc(base_time_utc)
+    quarter_starts = [base + timedelta(minutes=15 * i) for i in range(hours * 4)]
 
     def _cent(key):
         v = config.get(key)
@@ -1205,44 +1262,34 @@ def compute_price_buy_array(config, base_time_utc, hours):
 
     if mode == "fixed":
         p = _cent("electricityFixedCent")
-        return [p] * hours if p is not None else None
+        return [p] * (hours * 4) if p is not None else None
 
     if mode == "ht_nt":
         ht, nt = _cent("electricityHtCent"), _cent("electricityNtCent")
         if ht is None or nt is None:
             return None
         windows = config.get("electricityHtWindows") or []
-        out = []
-        for i in range(hours):
-            local_dt = (base_time_utc + timedelta(hours=i)).astimezone(get_ha_timezone())
-            out.append(ht if _hour_in_ht_windows(local_dt, windows) else nt)
-        return out
+        tz = get_ha_timezone()
+        return [ht if _hour_in_ht_windows(q.astimezone(tz), windows) else nt for q in quarter_starts]
 
     if mode == "dynamic":
         surcharge = _cent("electricityDynamicSurchargeCent")
         if surcharge is None:
             return None
-        spot = _fetch_awattar_prices()  # {epoch_ms: EUR/kWh brutto}
-        if not spot:
+        by_hour, by_quarter, bubble_by_hour = _spot_by_hour_and_quarter()
+        if not by_quarter:
             return None
-        by_hour = {}
-        for ts_ms, price in spot.items():
-            by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-        bubble_by_hour = {}
-        for ts_ms, price in _fetch_bubble_price_prediction().items():
-            bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-        # Fehlende Randstunden (jenseits des veroeffentlichten Awattar-Fensters): zuerst Bubbles
+        # Fehlende Randstunden (jenseits des veroeffentlichten Fensters): zuerst Bubbles
         # eigene, mehrtaegige Strompreisprognose verwenden (siehe _resolve_fallback_price) - eine
         # echte, tagesspezifische Prognose statt eines wiederverwendeten aelteren Tagesprofils. Nur
-        # wenn die ebenfalls fehlt, auf den letzten Tag mit echten Awattar-Daten zurueckfallen (bis
+        # wenn die ebenfalls fehlt, auf den letzten Tag mit echten Boersendaten zurueckfallen (bis
         # zu PRICE_FALLBACK_MAX_DAYS_BACK Tage), zuletzt auf den vorherigen Wert.
         bias = _bubble_bias(by_hour, bubble_by_hour)
         out = []
-        for i in range(hours):
-            h = (base_time_utc + timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
-            price = by_hour.get(h)
+        for q in quarter_starts:
+            price = by_quarter.get(q)
             if price is None:
-                price = _resolve_fallback_price(h, by_hour, bubble_by_hour, bias, markup=True)
+                price = _resolve_fallback_price(_hour_floor_utc(q), by_hour, bubble_by_hour, bias, markup=True)
             if price is None:
                 price = out[-1] - surcharge if out else 0.0
             out.append(round(price + surcharge, 5))
@@ -1255,36 +1302,36 @@ def compute_price_buy_array(config, base_time_utc, hours):
             return None
         windows = config.get("electricityNetzentgeltWindows") or []
         quarters = set(config.get("electricityNetzentgeltQuarters") or [])
-        spot = _fetch_awattar_prices()  # {epoch_ms: EUR/kWh brutto}
-        if not spot:
+        by_hour, by_quarter, bubble_by_hour = _spot_by_hour_and_quarter()
+        if not by_quarter:
             return None
-        by_hour = {}
-        for ts_ms, price in spot.items():
-            by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-        bubble_by_hour = {}
-        for ts_ms, price in _fetch_bubble_price_prediction().items():
-            bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
         bias = _bubble_bias(by_hour, bubble_by_hour)
+        tz = get_ha_timezone()
         out = []
         prev_raw_price = None
-        for i in range(hours):
-            h = (base_time_utc + timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
-            raw_price = by_hour.get(h)
+        for q in quarter_starts:
+            raw_price = by_quarter.get(q)
             if raw_price is None:
                 # Siehe "dynamic"-Zweig oben: erst Bubbles eigene mehrtaegige Preisprognose, dann ein
-                # echter Awattar-Preis eines frueheren Tages, zuletzt der vorherige Wert (Notnagel -
+                # echter Boersenpreis eines frueheren Tages, zuletzt der vorherige Wert (Notnagel -
                 # erzeugte ohne den Bubble-Fallback einen eingefrorenen Preisverlauf, siehe
                 # CHANGELOG 0.0.45.88).
-                raw_price = _resolve_fallback_price(h, by_hour, bubble_by_hour, bias, markup=True)
+                raw_price = _resolve_fallback_price(_hour_floor_utc(q), by_hour, bubble_by_hour, bias, markup=True)
             if raw_price is None:
                 raw_price = prev_raw_price if prev_raw_price is not None else 0.0
-            tariff = _netzentgelt_tariff_for_hour(h.astimezone(get_ha_timezone()), windows, quarters)
+            tariff = _netzentgelt_tariff_for_hour(q.astimezone(tz), windows, quarters)
             netzentgelt = ht if tariff == "ht" else (nt if tariff == "nt" else standard)
             out.append(round(raw_price + netzentgelt, 5))
             prev_raw_price = raw_price
         return out
 
     return None
+
+
+def compute_price_buy_array(config, base_time_utc, hours):
+    """Stuendlicher Einkaufspreis (EUR/kWh) ab base_time_utc fuer 'hours' Stunden - der Durchschnitt der vier Viertelstundenpreise (siehe
+    compute_price_buy_quarters). Das ist, was der Optimierer bekommt (p_buy_addon). None, wenn der Tarif nicht ausreichend konfiguriert ist."""
+    return _average_quarters_to_hours(compute_price_buy_quarters(config, base_time_utc, hours))
 
 
 # Einspeisung: entweder fester Verguetungssatz (electricitySellCent, bisheriges Verhalten - auch fuer Bestandskunden ohne electricitySellMode) oder
@@ -1312,45 +1359,46 @@ def _direct_marketing_cost_eur(config):
         return None
 
 
-def compute_price_sell_array(config, base_time_utc, hours):
-    """Stuendlicher Einspeisepreis (EUR/kWh) ab base_time_utc fuer 'hours' Stunden bei Direktvermarktung: Boersenpreis (netto, EPEX Day-Ahead - ohne
-    Mehrwertsteuer, so wird er ausgezahlt) minus Kostenabzug des Direktvermarkters. Die Boersenpreise kommen wie beim dynamischen Stromtarif aus Awattar
-    (veroeffentlichtes Fenster) und danach aus Bubbles Preisprognose samt abschmelzender Fehlerkorrektur (siehe _resolve_fallback_price) - der Preis kann
-    also negativ werden. None, wenn nicht Direktvermarktung gewaehlt ist, der Kostenabzug fehlt oder keine Boersenpreise vorliegen."""
+def compute_price_sell_quarters(config, base_time_utc, hours):
+    """Einspeisepreis (EUR/kWh) je VIERTELSTUNDE ab base_time_utc (volle Stunde) fuer 'hours' Stunden (4*hours Werte) bei Direktvermarktung: Boersenpreis
+    (netto, EPEX Day-Ahead - ohne Mehrwertsteuer, so wird er ausgezahlt) minus Kostenabzug des Direktvermarkters. Die Boersenpreise kommen wie beim
+    dynamischen Stromtarif aus Energy-Charts (veroeffentlichtes Fenster) und danach aus Bubbles Preisprognose samt abschmelzender Fehlerkorrektur
+    (siehe _resolve_fallback_price) - der Preis kann also negativ werden. None, wenn nicht Direktvermarktung gewaehlt ist, der Kostenabzug fehlt oder
+    keine Boersenpreise vorliegen."""
     if electricity_sell_mode(config) != ELECTRICITY_SELL_MODE_DIRECT_MARKETING:
         return None
     cost = _direct_marketing_cost_eur(config)
     if cost is None:
         return None
-    spot = _fetch_awattar_prices()  # {epoch_ms: EUR/kWh brutto}
-    if not spot:
+    by_hour, by_quarter, bubble_by_hour = _spot_by_hour_and_quarter()
+    if not by_quarter:
         return None
-    by_hour = {}
-    for ts_ms, price in spot.items():
-        by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
-    bubble_by_hour = {}
-    for ts_ms, price in _fetch_bubble_price_prediction().items():
-        bubble_by_hour[datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)] = price
     bias = _bubble_bias(by_hour, bubble_by_hour)
+    base = _hour_floor_utc(base_time_utc)
     out = []
     prev_gross = None
-    for i in range(hours):
-        h = (base_time_utc + timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
-        gross = by_hour.get(h)
+    for i in range(hours * 4):
+        q = base + timedelta(minutes=15 * i)
+        gross = by_quarter.get(q)
         if gross is None:
-            gross = _resolve_fallback_price(h, by_hour, bubble_by_hour, bias)
+            gross = _resolve_fallback_price(_hour_floor_utc(q), by_hour, bubble_by_hour, bias)
         if gross is None:
             gross = prev_gross if prev_gross is not None else 0.0
-        out.append(round(gross / AWATTAR_VAT_FACTOR - cost, 5))
+        out.append(round(gross / SPOT_VAT_FACTOR - cost, 5))
         prev_gross = gross
     return out
+
+
+def compute_price_sell_array(config, base_time_utc, hours):
+    "Stuendlicher Einspeisepreis (EUR/kWh) bei Direktvermarktung - der Durchschnitt der vier Viertelstundenpreise (siehe compute_price_sell_quarters); None, wenn nicht berechenbar."
+    return _average_quarters_to_hours(compute_price_sell_quarters(config, base_time_utc, hours))
 
 
 def describe_missing_sell_price(config):
     "Klartext, warum bei Direktvermarktung kein Einspeisepreis berechnet werden konnte."
     if _direct_marketing_cost_eur(config) is None:
         return "Der Kostenabzug der Direktvermarktung ist nicht eingetragen. Trage ihn auf der Konfigurationsseite unter „Strom“ ein."
-    return "Der Einspeisepreis (Direktvermarktung) fehlt: die Börsenpreise von Awattar konnten nicht geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
+    return "Der Einspeisepreis (Direktvermarktung) fehlt: die Börsenpreise konnten nicht von Energy-Charts geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
 
 
 @app.route("/electricity/price-preview", methods=["GET"])
@@ -1370,40 +1418,40 @@ def electricity_price_preview():
     if surcharge_ct is None:
         return jsonify({"ok": False, "reason": "no_surcharge"})
 
-    spot = _fetch_awattar_prices()  # {hour_start_epoch_ms: EUR/kWh brutto}
+    spot = _fetch_spot_quarters()  # {quarter_start_epoch_ms: EUR/kWh brutto}
     if not spot:
         return jsonify({"ok": False, "reason": "no_spot"})
 
     now = datetime.now(timezone.utc)
-    hour_start_ms = int(now.replace(minute=0, second=0, microsecond=0).timestamp() * 1000)
-    spot_eur = spot.get(hour_start_ms)
-    if spot_eur is None:  # aktuelle Stunde nicht abgedeckt -> letzten bekannten Wert davor nehmen
-        past = [ts for ts in spot if ts <= hour_start_ms]
+    quarter_start_ms = int(now.timestamp() * 1000) // QUARTER_MS * QUARTER_MS
+    spot_eur = spot.get(quarter_start_ms)
+    if spot_eur is None:  # aktuelle Viertelstunde nicht abgedeckt -> letzten bekannten Wert davor nehmen
+        past = [ts for ts in spot if ts <= quarter_start_ms]
         spot_eur = spot[max(past)] if past else spot[min(spot)]
 
     spot_ct = round(spot_eur * 100.0, 2)
-    spot_ct_netto = round(spot_ct / AWATTAR_VAT_FACTOR, 2)
+    spot_ct_netto = round(spot_ct / SPOT_VAT_FACTOR, 2)
     total_ct = round(spot_ct + surcharge_ct, 2)
     now_local = now.astimezone(get_ha_timezone())
-    hour_local = now_local.replace(minute=0, second=0, microsecond=0)
+    quarter_local = datetime.fromtimestamp(quarter_start_ms / 1000, tz=timezone.utc).astimezone(get_ha_timezone())
 
-    # Awattar veroeffentlicht nur Stundenpreise - es gibt keinen 15-Minuten-Kurs zum Anzeigen.
+    # "hour" heisst aus Kompatibilitaetsgruenden weiter so, ist aber die laufende VIERTELSTUNDE (Boersenpreise kommen in 15-Minuten-Aufloesung).
     return jsonify({
         "ok": True,
         "surcharge_ct": round(surcharge_ct, 2),
         "spot_ct": spot_ct,
         "spot_ct_netto": spot_ct_netto,
         "generated_at": now_local.isoformat(),
-        "hour": {"start": hour_local.isoformat(), "total_ct": total_ct},
+        "hour": {"start": quarter_local.isoformat(), "total_ct": total_ct},
     })
 
 
-def _contiguous_hour_blocks(hours, tariff):
-    "Zusammenhaengende Stundenfolgen (= Zeitfenster) einer Tarifstufe aus hours=[(utc, local, tariff)] als Liste von [(utc, local), ...] in zeitlicher Reihenfolge."
+def _contiguous_slot_blocks(slots, tariff):
+    "Zusammenhaengende Zeitfolgen (= Zeitfenster) einer Tarifstufe aus slots=[(utc, local, tariff)] als Liste von [(utc, local), ...] in zeitlicher Reihenfolge."
     blocks, run = [], []
-    for hour_utc, hour_local, hour_tariff in hours:
-        if hour_tariff == tariff:
-            run.append((hour_utc, hour_local))
+    for slot_utc, slot_local, slot_tariff in slots:
+        if slot_tariff == tariff:
+            run.append((slot_utc, slot_local))
         elif run:
             blocks.append(run)
             run = []
@@ -1412,45 +1460,30 @@ def _contiguous_hour_blocks(hours, tariff):
     return blocks
 
 
-def _pick_preview_hour(blocks, current_hour_utc):
-    """Waehlt die Stunde fuer die Preis-Pruefzeile einer Tarifstufe (blocks aus _contiguous_hour_blocks, nicht
-    leer) - nie die erste oder letzte Stunde eines Zeitfensters, weil ein Tarif auch mitten in einer Stunde
-    beginnen/enden kann und diese Randstunden dann gemischt sind: nach vorne (naechstes Fenster) die zweite
-    Stunde des Fensters (hat es nur eine, diese), nach hinten (zuletzt zurueckliegendes Fenster) die
-    vorletzte. Liegt die laufende Stunde im Fenster: eine Innenstunde bleibt, die erste Stunde wird zur zweiten
-    (nach vorne), die letzte zur vorletzten (nach hinten). Gibt es kein Fenster mit laufender Stunde, gilt das
-    naechste spaetere Fenster, sonst das letzte zurueckliegende."""
-    def forward(block):
-        return block[min(1, len(block) - 1)]
-
-    def backward(block):
-        return block[max(len(block) - 2, 0)]
-
+def _pick_preview_slot(blocks, current_slot_utc):
+    """Waehlt die Viertelstunde fuer die Preis-Pruefzeile einer Tarifstufe (blocks aus _contiguous_slot_blocks, nicht leer): die laufende
+    Viertelstunde, wenn sie in einem Fenster dieser Stufe liegt, sonst die erste des naechsten spaeteren Fensters, sonst die letzte des zuletzt
+    zurueckliegenden. Die Fenster sind viertelstundengenau, daher sind auch Randviertelstunden eindeutig."""
     for block in blocks:
-        for position, hour in enumerate(block):
-            if hour[0] == current_hour_utc:
-                if position == 0:
-                    return forward(block)
-                if position == len(block) - 1:
-                    return backward(block)
-                return hour
+        for slot in block:
+            if slot[0] == current_slot_utc:
+                return slot
     for block in blocks:
-        if block[0][0] > current_hour_utc:
-            return forward(block)
-    return backward(blocks[-1])
+        if block[0][0] > current_slot_utc:
+            return block[0]
+    return blocks[-1][-1]
 
 
 @app.route("/electricity/variable-tariff-preview", methods=["POST"])
 def electricity_variable_tariff_preview():
     """Pruefzeile je Tarifstufe im Modus "Dynamischer Tarif + variable Netzentgelte" (Modul 3): zeigt fuer
     Niedertarif, Hochtarif und Standardtarif den Gesamtpreis (fixe Preisbestandteile + Boersen-Brutto) EINER
-    passenden Stunde von heute - die laufende Stunde, wenn sie in einem Zeitfenster dieser Tarifstufe liegt,
-    sonst die des naechsten spaeteren, sonst des zuletzt zurueckliegenden Fensters; jeweils nie die erste oder
-    letzte Stunde eines Fensters (siehe _pick_preview_hour). Eingaben kommen im Body (noch nicht gespeichert, waehrend der
-    Nutzer tippt): nt_ct/ht_ct/standard_ct (je optional), windows, quarters. Awattar liefert nur Stundenpreise,
-    daher eine Stunde statt einer Viertelstunde. Antwort immer HTTP 200; je Tarifstufe ein "status":
-    ok | no_window (heute keine Stunde in dieser Stufe) | quarter_inactive (HT/NT: aktuelles Quartal nicht
-    gewaehlt) | no_spot (kein Boersenpreis fuer diese Stunde)."""
+    passenden VIERTELSTUNDE von heute - die laufende, wenn sie in einem Zeitfenster dieser Tarifstufe liegt,
+    sonst die des naechsten spaeteren, sonst des zuletzt zurueckliegenden Fensters (siehe _pick_preview_slot). Eingaben kommen im Body (noch nicht
+    gespeichert, waehrend der Nutzer tippt): nt_ct/ht_ct/standard_ct (je optional), windows, quarters. Antwort immer HTTP 200; je Tarifstufe
+    ein "status": ok | no_window (heute keine Viertelstunde in dieser Stufe) | quarter_inactive (HT/NT: aktuelles Quartal nicht
+    gewaehlt) | no_spot (kein Boersenpreis fuer diese Viertelstunde). start/end (Minuten seit Mitternacht, lokal) beschreiben die Viertelstunde;
+    start_hour/end_hour bleiben fuer aeltere Frontends erhalten."""
     body = request.get_json(silent=True) or {}
 
     def _ct(key):
@@ -1469,7 +1502,7 @@ def electricity_variable_tariff_preview():
             continue
     fixed_ct = {"nt": _ct("nt_ct"), "ht": _ct("ht_ct"), "standard": _ct("standard_ct")}
 
-    spot = _fetch_awattar_prices()  # {hour_start_epoch_ms: EUR/kWh brutto}
+    spot = _fetch_spot_quarters()  # {quarter_start_epoch_ms: EUR/kWh brutto}
     if not spot:
         return jsonify({"ok": False, "reason": "no_spot"})
 
@@ -1477,40 +1510,43 @@ def electricity_variable_tariff_preview():
     now_utc = datetime.now(timezone.utc)
     now_local = now_utc.astimezone(tz)
     today = now_local.date()
-    current_hour_utc = now_utc.replace(minute=0, second=0, microsecond=0)
+    current_slot_utc = datetime.fromtimestamp(int(now_utc.timestamp() * 1000) // QUARTER_MS * QUARTER_MS / 1000, tz=timezone.utc)
 
-    # Alle Stunden des heutigen Kalendertags (lokal) - 23/25 an Zeitumstellungstagen.
-    hours = []
-    hour_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    # Alle Viertelstunden des heutigen Kalendertags (lokal) - 92/100 an Zeitumstellungstagen.
+    slots = []
+    slot_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
     while True:
-        hour_local = hour_utc.astimezone(tz)
-        if hour_local.date() != today:
+        slot_local = slot_utc.astimezone(tz)
+        if slot_local.date() != today:
             break
-        hours.append((hour_utc, hour_local, _netzentgelt_tariff_for_hour(hour_local, windows, quarters)))
-        hour_utc += timedelta(hours=1)
+        slots.append((slot_utc, slot_local, _netzentgelt_tariff_for_hour(slot_local, windows, quarters)))
+        slot_utc += timedelta(minutes=15)
 
     quarter_active_today = ((today.month - 1) // 3 + 1) in quarters
     result = {}
     for tariff in ("nt", "ht", "standard"):
-        blocks = _contiguous_hour_blocks(hours, tariff)
+        blocks = _contiguous_slot_blocks(slots, tariff)
         if not blocks:
             result[tariff] = {"status": "quarter_inactive" if tariff != "standard" and not quarter_active_today else "no_window"}
             continue
-        hour_start_utc, hour_start_local = _pick_preview_hour(blocks, current_hour_utc)
-        relation = "current" if hour_start_utc == current_hour_utc else ("next" if hour_start_utc > current_hour_utc else "past")
-        spot_eur = spot.get(int(hour_start_utc.timestamp() * 1000))
+        slot_start_utc, slot_start_local = _pick_preview_slot(blocks, current_slot_utc)
+        relation = "current" if slot_start_utc == current_slot_utc else ("next" if slot_start_utc > current_slot_utc else "past")
+        spot_eur = spot.get(int(slot_start_utc.timestamp() * 1000))
         if spot_eur is None:
             result[tariff] = {"status": "no_spot"}
             continue
         spot_ct = round(spot_eur * 100.0, 2)
         fixed = fixed_ct[tariff]
+        start_min = slot_start_local.hour * 60 + slot_start_local.minute
         result[tariff] = {
             "status": "ok",
             "relation": relation,
-            "start_hour": hour_start_local.hour,
-            "end_hour": hour_start_local.hour + 1,
+            "start": start_min,
+            "end": start_min + 15,
+            "start_hour": slot_start_local.hour,
+            "end_hour": slot_start_local.hour + 1,
             "spot_ct": spot_ct,
-            "spot_ct_netto": round(spot_ct / AWATTAR_VAT_FACTOR, 2),  # Boerse ohne Mehrwertsteuer (andere Apps, z.B. Tibber, zeigen den Spotpreis netto)
+            "spot_ct_netto": round(spot_ct / SPOT_VAT_FACTOR, 2),  # Boerse ohne Mehrwertsteuer (andere Apps, z.B. Tibber, zeigen den Spotpreis netto)
             "fixed_ct": fixed,
             "total_ct": round(spot_ct + fixed, 2) if fixed is not None else None,
         }
@@ -1543,11 +1579,11 @@ def describe_missing_buy_price(config):
     if mode == "dynamic":
         if config.get("electricityDynamicSurchargeCent") in (None, ""):
             return f"Der Strompreis fehlt: beim dynamischen Tarif ist kein Aufschlag eingetragen. Trage ihn {where} ein."
-        return "Der Strompreis fehlt: die Börsenpreise von Awattar konnten nicht geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
+        return "Der Strompreis fehlt: die Börsenpreise konnten nicht von Energy-Charts geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
     if mode == "dynamic_variable":
         if any(config.get(k) in (None, "") for k in ("electricityNetzentgeltHtCent", "electricityNetzentgeltNtCent", "electricityNetzentgeltStandardCent")):
             return f"Der Strompreis fehlt: beim dynamischen Tarif mit variablen Netzentgelten fehlt mindestens ein Netzentgelt (HT, NT oder Standard). Trage sie {where} ein."
-        return "Der Strompreis fehlt: die Börsenpreise von Awattar konnten nicht geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
+        return "Der Strompreis fehlt: die Börsenpreise konnten nicht von Energy-Charts geladen werden. Das Add-on versucht es mit dem nächsten Sync erneut."
     return f"Der Strompreis fehlt: der Tarifmodus „{mode}“ ist unbekannt. Wähle {where} einen Tarif."
 
 
@@ -2479,18 +2515,23 @@ def _actual_hour_energy(hour_start_utc, archive_by_hour, pv_by_hour):
     return result
 
 
-def _price_sell_hourly(config, base_utc, hours):
-    "Einspeisepreis (EUR/kWh) je Stunde ab base_utc gemaess Einspeise-Modus der Konfiguration (siehe sync_site_data); None, wenn nicht ermittelbar."
+def _price_sell_quarters(config, base_utc, hours):
+    "Einspeisepreis (EUR/kWh) je VIERTELSTUNDE (4*hours Werte) ab base_utc gemaess Einspeise-Modus der Konfiguration; None, wenn nicht ermittelbar."
     mode = electricity_sell_mode(config)
     if mode == ELECTRICITY_SELL_MODE_NONE:
-        return [0.0] * hours
+        return [0.0] * (hours * 4)
     if mode == ELECTRICITY_SELL_MODE_DIRECT_MARKETING:
-        return compute_price_sell_array(config, base_utc, hours)
+        return compute_price_sell_quarters(config, base_utc, hours)
     try:
         sell_cent = config.get("electricitySellCent")
-        return [float(sell_cent) / 100.0] * hours if sell_cent not in (None, "") else None
+        return [float(sell_cent) / 100.0] * (hours * 4) if sell_cent not in (None, "") else None
     except (TypeError, ValueError):
         return None
+
+
+def _price_sell_hourly(config, base_utc, hours):
+    "Einspeisepreis (EUR/kWh) je Stunde ab base_utc gemaess Einspeise-Modus der Konfiguration (siehe sync_site_data; Durchschnitt der Viertelstundenpreise); None, wenn nicht ermittelbar."
+    return _average_quarters_to_hours(_price_sell_quarters(config, base_utc, hours))
 
 
 def _local_day_hours(day_offset):
@@ -3144,27 +3185,33 @@ def readAussentemperatur():
 def readStrompreis():
     """Strompreis-Chart ab 0 Uhr heute (wie /dashboard/aussentemperatur, gleicher Grund).
     compute_price_buy_array deckt dabei auch bereits vergangene Stunden des heutigen Tages korrekt mit
-    echten Awattar-Marktpreisen ab (nicht nur Zukunft). 'knownHours' (siehe Nutzer-Vorgabe): wie viele
-    Stunden ab labels[0] bereits von Awattar veroeffentlichte, also BEKANNTE (nicht vorhergesagte)
+    echten Energy-Charts-Marktpreisen ab (nicht nur Zukunft). 'knownHours' (siehe Nutzer-Vorgabe): wie viele
+    Stunden ab labels[0] bereits von Energy-Charts veroeffentlichte, also BEKANNTE (nicht vorhergesagte)
     Preise sind - diese sollen im Chart durchgezogen bleiben, auch wenn sie in der Zukunft liegen; erst
     danach beginnt die gestrichelte eigene Prognose. Nur ein zusammenhaengender Praefix zaehlt (bricht
-    an der ersten Luecke ab) - Awattar veroeffentlicht ein durchgehendes Fenster, keine einzelnen
+    an der ersten Luecke ab) - Energy-Charts veroeffentlicht ein durchgehendes Fenster, keine einzelnen
     Stunden verstreut in der Zukunft."""
     config = _read_current_config()
     midnight_local = _hour_floor(_local_now().replace(hour=0))
     midnight_utc = midnight_local.astimezone(timezone.utc)
-    prices = compute_price_buy_array(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
+    quarter_prices = compute_price_buy_quarters(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
+    prices = _average_quarters_to_hours(quarter_prices) or []
     labels = [(midnight_local + timedelta(hours=i)).isoformat() for i in range(len(prices))]
+    quarter_labels = [(midnight_utc + timedelta(minutes=15 * i)).astimezone(get_ha_timezone()).isoformat() for i in range(len(quarter_prices))]
     try:
-        awattar_prices = _fetch_awattar_prices()
+        spot_quarters = _fetch_spot_quarters()
     except Exception:
-        awattar_prices = {}
-    known_hours = 0
-    for label in labels:
-        if int(datetime.fromisoformat(label).timestamp() * 1000) not in awattar_prices:
+        spot_quarters = {}
+    known_quarters = 0
+    for label in quarter_labels:
+        if int(datetime.fromisoformat(label).timestamp() * 1000) not in spot_quarters:
             break
-        known_hours += 1
-    return jsonify({"status": "success", "labels": labels, "p_buy": prices, "knownHours": known_hours})
+        known_quarters += 1
+    mode = config.get("electricityTariffMode") or "fixed"
+    uses_spot = mode in DYNAMIC_TARIFF_MODES or electricity_sell_mode(config) == ELECTRICITY_SELL_MODE_DIRECT_MARKETING
+    return jsonify({"status": "success", "labels": labels, "p_buy": prices, "knownHours": known_quarters // 4,
+                    "quarterLabels": quarter_labels, "p_buy_quarters": quarter_prices, "knownQuarters": known_quarters,
+                    "source": SPOT_PRICE_SOURCE_TEXT if uses_spot else None})
 
 
 @app.route("/dashboard/battery-soc-forecast-vs-actual", methods=["GET"])
@@ -5736,11 +5783,11 @@ PRICE_LOW_THRESHOLD_CENT = 25
 
 
 def _current_gross_buy_price_eur(config):
-    """Brutto-Einkaufspreis der aktuellen Stunde (EUR/kWh) - exakt der Wert, den der Strompreis-Chart (readStrompreis) fuer diese Stunde zeigt: Boersenpreis inkl. Aufschlag/Netzentgelt bzw. fester/HT-NT-Tarif aus der Konfiguration (siehe compute_price_buy_array). None, wenn der Tarif nicht (ausreichend) konfiguriert ist oder keine Preise vorliegen."""
+    """Brutto-Einkaufspreis der aktuellen Viertelstunde (EUR/kWh) - exakt der Wert, den der Strompreis-Chart (readStrompreis) fuer diese Viertelstunde zeigt: Boersenpreis inkl. Aufschlag/Netzentgelt bzw. fester/HT-NT-Tarif aus der Konfiguration (siehe compute_price_buy_array). None, wenn der Tarif nicht (ausreichend) konfiguriert ist oder keine Preise vorliegen."""
     midnight_utc = _hour_floor(_local_now().replace(hour=0)).astimezone(timezone.utc)
-    now_hour_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-    prices = compute_price_buy_array(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
-    index = int((now_hour_utc - midnight_utc).total_seconds() // 3600)
+    now_utc = datetime.now(timezone.utc)
+    prices = compute_price_buy_quarters(config, midnight_utc, MIDNIGHT_ANCHORED_CHART_HOURS) or []
+    index = int((now_utc - midnight_utc).total_seconds() // 900)
     if index < 0 or index >= len(prices):
         return None
     return prices[index]
@@ -5884,7 +5931,7 @@ def compute_wb_p_min():
 # ---- Laderegel: Endwert-Stufen des E-Autos (siehe ev_tiers.py) ----------------------------------------------------------------------------
 # Preis-Historie fuer die Quantile: Boersenpreis (brutto, ohne Netzentgelt/Aufschlag) je Stunde. Gespeichert wird der Boersenpreis statt
 # des fertigen Einkaufspreises, damit eine spaetere Tarif-Aenderung (Netzentgelt, Aufschlag) rueckwirkend gilt.
-SPOT_HISTORY_PATH = "/data/spot_price_history.json"
+SPOT_HISTORY_PATH = "/data/spot_price_history_quarters.json"  # Viertelstunden-Historie (die frueheren Stunden-Dateien spot_price_history.json bleiben ungenutzt liegen)
 SPOT_HISTORY_DAYS = 35
 SPOT_HISTORY_KEEP_DAYS = 42
 SPOT_HISTORY_BACKFILL_CHUNK_DAYS = 7
@@ -5894,7 +5941,7 @@ _spot_history_lock = threading.Lock()
 
 
 def _load_spot_history():
-    "({hour_start_epoch_ms: EUR/kWh brutto}, meta) - leer, wenn die Datei fehlt oder unlesbar ist."
+    "({quarter_start_epoch_ms: EUR/kWh brutto}, meta) - leer, wenn die Datei fehlt oder unlesbar ist."
     try:
         with open(SPOT_HISTORY_PATH, "r") as f:
             data = json.load(f)
@@ -5914,36 +5961,35 @@ def _save_spot_history(prices, meta):
 
 
 def update_spot_price_history():
-    """Haelt die Boersenpreis-Historie der letzten SPOT_HISTORY_DAYS Tage aktuell: uebernimmt die bereits vergangenen Stunden aus dem
-    Awattar-Fenster des stuendlichen Syncs und fuellt Luecken (erster Start, laengere Pause) in Wochen-Abschnitten bei Awattar nach -
-    hoechstens einmal je SPOT_HISTORY_BACKFILL_RETRY_SECONDS, damit ein Ausfall der API den Sync nicht ausbremst."""
+    """Haelt die Boersenpreis-Historie (Viertelstunden) der letzten SPOT_HISTORY_DAYS Tage aktuell: uebernimmt die bereits vergangenen
+    Viertelstunden aus dem Fenster des stuendlichen Syncs und fuellt Luecken (erster Start, laengere Pause) in Wochen-Abschnitten bei
+    Energy-Charts nach - hoechstens einmal je SPOT_HISTORY_BACKFILL_RETRY_SECONDS, damit ein Ausfall der API den Sync nicht ausbremst."""
     with _spot_history_lock:
         prices, meta = _load_spot_history()
-        hour_ms = int(time.time() // 3600) * 3600 * 1000
+        now_ms = int(time.time() * 1000)
+        quarter_ms = now_ms - now_ms % QUARTER_MS
         day_ms = 24 * 3600 * 1000
-        for ts, price in _fetch_awattar_prices().items():
-            if ts < hour_ms:
+        for ts, price in _fetch_spot_quarters().items():
+            if ts < quarter_ms:
                 prices[ts] = price
-        window_start = hour_ms - SPOT_HISTORY_DAYS * day_ms
-        have = sum(1 for ts in prices if window_start <= ts < hour_ms)
-        if have < 0.95 * SPOT_HISTORY_DAYS * 24 and time.time() - meta.get("last_backfill_attempt", 0) > SPOT_HISTORY_BACKFILL_RETRY_SECONDS:
+        window_start = quarter_ms - SPOT_HISTORY_DAYS * day_ms
+        have = sum(1 for ts in prices if window_start <= ts < quarter_ms)
+        if have < 0.95 * SPOT_HISTORY_DAYS * 96 and time.time() - meta.get("last_backfill_attempt", 0) > SPOT_HISTORY_BACKFILL_RETRY_SECONDS:
             meta["last_backfill_attempt"] = time.time()
-            chunk_ms = SPOT_HISTORY_BACKFILL_CHUNK_DAYS * day_ms
-            start = window_start
-            while start < hour_ms:
-                end = min(start + chunk_ms, hour_ms)
+            first_day = datetime.fromtimestamp(window_start / 1000, tz=timezone.utc).astimezone(get_ha_timezone()).date()
+            last_day = _local_now().date()
+            day = first_day
+            while day <= last_day:
+                chunk_end = min(day + timedelta(days=SPOT_HISTORY_BACKFILL_CHUNK_DAYS - 1), last_day)
                 try:
-                    resp = requests.get(AWATTAR_URL, params={"start": start, "end": end}, timeout=20)
-                    resp.raise_for_status()
-                    for row in resp.json().get("data", []):
-                        ts = int(row["start_timestamp"])
-                        if ts < hour_ms:
-                            prices[ts] = round(float(row["marketprice"]) / 1000.0 * AWATTAR_VAT_FACTOR, 5)
+                    for ts, price in _request_energy_charts(day, chunk_end).items():
+                        if ts < quarter_ms:
+                            prices[ts] = price
                 except Exception as e:
-                    print("[Shyft] Preis-Historie: Nachfuellen bei Awattar fehlgeschlagen:", repr(e))
+                    print("[Shyft] Preis-Historie: Nachfuellen bei Energy-Charts fehlgeschlagen:", repr(e))
                     break
-                start = end
-        cutoff = hour_ms - SPOT_HISTORY_KEEP_DAYS * day_ms
+                day = chunk_end + timedelta(days=1)
+        cutoff = quarter_ms - SPOT_HISTORY_KEEP_DAYS * day_ms
         prices = {ts: v for ts, v in prices.items() if ts >= cutoff}
         _save_spot_history(prices, meta)
 
@@ -5978,17 +6024,18 @@ def _dynamic_tariff_adder(config):
 
 
 def spot_history_buy_prices(config):
-    "Einkaufspreise (brutto, EUR/kWh) je Stunde der letzten SPOT_HISTORY_DAYS Tage mit dem heutigen Tarif; None ohne dynamischen Tarif."
+    "Einkaufspreise (brutto, EUR/kWh) je Stunde der letzten SPOT_HISTORY_DAYS Tage mit dem heutigen Tarif (Stundenpreis = Durchschnitt der vier Viertelstunden); None ohne dynamischen Tarif."
     adder = _dynamic_tariff_adder(config)
     if adder is None:
         return None
-    prices, _ = _load_spot_history()
+    quarters, _ = _load_spot_history()
     hour_ms = int(time.time() // 3600) * 3600 * 1000
     out = []
     for ts in range(hour_ms - SPOT_HISTORY_DAYS * 24 * 3600 * 1000, hour_ms, 3600 * 1000):
-        raw = prices.get(ts)
-        if raw is not None:
-            out.append(raw + adder(datetime.fromtimestamp(ts / 1000, tz=timezone.utc)))
+        slots = [quarters.get(ts + k * QUARTER_MS) for k in range(4)]
+        if None in slots:
+            continue
+        out.append(sum(raw + adder(datetime.fromtimestamp((ts + k * QUARTER_MS) / 1000, tz=timezone.utc)) for k, raw in enumerate(slots)) / 4.0)
     return out
 
 
@@ -12846,7 +12893,7 @@ DEMO_DYNAMIC_SURCHARGE_CENT = 22
 
 def _overlay_live_demo_series(input_csv, start_utc):
     """Ueberschreibt im statischen Demo-input_csv die Spalten Temperature / PV_generation / p_buy
-    mit LIVE-Werten (open-meteo-Wetter + Default-m2-PV-Prognose + Awattar-Boersenpreis + fixer
+    mit LIVE-Werten (open-meteo-Wetter + Default-m2-PV-Prognose + Energy-Charts-Boersenpreis + fixer
     Anteil), damit die Dashboard-Charts im Demo-Modus zur aktuellen Jahreszeit / Boersenlage passen
     statt eine statische Sommerkurve zu zeigen. Bewusst inkonsistent zum restlichen (statischen)
     Demo-Datensatz - Nutzerwunsch. Best effort: schlaegt eine Quelle fehl, bleibt die jeweilige
@@ -14173,8 +14220,8 @@ def skip_hourly_optimization_if_plan_fits():
 
 
 # ============================================================================
-# Ausnahme: neue Day-ahead-Preise. Bei den dynamischen Tarifen (Awattar) kommen die Preise des Folgetags am fruehen Nachmittag. Die
-# stuendlichen Laeufe um 13:55, 14:55 und 15:55 (also rund um 14, 15 und 16 Uhr) fragen Awattar in jedem Fall neu ab (ohne Cache), sofern der
+# Ausnahme: neue Day-ahead-Preise. Bei den dynamischen Tarifen (Energy-Charts) kommen die Preise des Folgetags am fruehen Nachmittag. Die
+# stuendlichen Laeufe um 13:55, 14:55 und 15:55 (also rund um 14, 15 und 16 Uhr) fragen Energy-Charts in jedem Fall neu ab (ohne Cache), sofern der
 # letzte Optimierungslauf noch keine Preise des Folgetags kannte. Gibt es neue, wird sofort neu optimiert - auch wenn der Plan sonst noch
 # passen wuerde (siehe skip_hourly_optimization_if_plan_fits).
 # ============================================================================
@@ -14185,11 +14232,11 @@ DYNAMIC_TARIFF_MODES = ("dynamic", "dynamic_variable")
 
 
 def _record_price_horizon_used(config):
-    "Merkt sich, bis zu welcher Stunde echte Awattar-Preise im zuletzt gesendeten Optimierungslauf lagen (nur bei dynamischen Tarifen) - Grundlage fuer day_ahead_prices_newly_available."
+    "Merkt sich, bis zu welcher Stunde echte Energy-Charts-Preise im zuletzt gesendeten Optimierungslauf lagen (nur bei dynamischen Tarifen) - Grundlage fuer day_ahead_prices_newly_available."
     if (config.get("electricityTariffMode") or "fixed") not in DYNAMIC_TARIFF_MODES:
         return
     try:
-        prices = _fetch_awattar_prices()
+        prices = _fetch_spot_quarters()
         if not prices:
             return
         tmp_path = OPTIMIZATION_PRICE_STATE_PATH + ".tmp"
@@ -14201,8 +14248,8 @@ def _record_price_horizon_used(config):
 
 
 def day_ahead_prices_newly_available(config, now_local=None):
-    """True, wenn Awattar jetzt Preise des Folgetags liefert, die der letzte Optimierungslauf noch nicht kannte. Nur bei dynamischen Tarifen und nur
-    im Zeitfenster DAY_AHEAD_CHECK_WINDOW_START..END (lokale Zeit); dort wird Awattar in jedem Fall neu abgefragt (kein Cache). Bei jedem Fehler False."""
+    """True, wenn die Boerse jetzt Preise des Folgetags liefert, die der letzte Optimierungslauf noch nicht kannte. Nur bei dynamischen Tarifen und nur
+    im Zeitfenster DAY_AHEAD_CHECK_WINDOW_START..END (lokale Zeit); dort werden die Boersenpreise in jedem Fall neu abgefragt (kein Cache). Bei jedem Fehler False."""
     if (config.get("electricityTariffMode") or "fixed") not in DYNAMIC_TARIFF_MODES:
         return False
     now_local = now_local or _local_now()
@@ -14211,9 +14258,9 @@ def day_ahead_prices_newly_available(config, now_local=None):
         return False
     try:
         tomorrow_start = (now_local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        prices = _fetch_awattar_prices(force_refresh=True)
+        prices = _fetch_spot_quarters(force_refresh=True)
         if not prices:
-            print("[Shyft] Day-ahead-Abfrage: Awattar liefert keine Preise.")
+            print("[Shyft] Day-ahead-Abfrage: Energy-Charts liefert keine Preise.")
             return False
         newest = max(prices)
         try:
@@ -14222,7 +14269,7 @@ def day_ahead_prices_newly_available(config, now_local=None):
         except Exception:
             used = 0
         if newest >= int(tomorrow_start.timestamp() * 1000) and newest > used:
-            print(f"[Shyft] Neue Day-ahead-Preise von Awattar (bis {datetime.fromtimestamp(newest / 1000, tz=timezone.utc).isoformat()}).")
+            print(f"[Shyft] Neue Day-ahead-Preise von Energy-Charts (bis {datetime.fromtimestamp(newest / 1000, tz=timezone.utc).isoformat()}).")
             return True
         print("[Shyft] Day-ahead-Abfrage: noch keine neuen Preise für den Folgetag.")
     except Exception as e:

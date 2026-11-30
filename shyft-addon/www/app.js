@@ -3262,8 +3262,8 @@ function buildNetzentgeltQuarterField() {
 // Pruefzeilen fuer den Modus "Dynamischer Tarif + variable Netzentgelte" (Modul 3): hinter jedem der drei
 // Preisbestandteil-Felder (fields = {nt, ht, standard}, je das von buildConfigNumberField gelieferte Element)
 // steht der Gesamtpreis einer passenden Stunde von heute - laufende Stunde, sonst die naechste, sonst die
-// zuletzt zurueckliegende dieser Tarifstufe (siehe /electricity/variable-tariff-preview). Stunde statt
-// Viertelstunde: die Boerse (Awattar) liefert nur Stundenpreise. Die Werte kommen live aus den Eingabefeldern
+// zuletzt zurueckliegende dieser Tarifstufe (siehe /electricity/variable-tariff-preview) - jeweils eine
+// Viertelstunde (die Boerse liefert 15-Minuten-Preise). Die Werte kommen live aus den Eingabefeldern
 // (auch waehrend des Tippens), Zeitfenster/Quartale aus configData.
 function buildNetzentgeltTariffPreviews(fields) {
     const lines = {};
@@ -3286,9 +3286,10 @@ function buildNetzentgeltTariffPreviews(fields) {
     function describe(tariff, info) {
         if (!info) return '';
         if (info.status === 'quarter_inactive') return 'gilt im aktuellen Quartal nicht';
-        if (info.status === 'no_window') return tariff === 'standard' ? 'heute keine Stunde im Standardtarif' : 'heute kein Zeitfenster';
-        if (info.status === 'no_spot') return 'Börsenpreis für diese Stunde nicht abrufbar';
-        const prefix = 'heute ' + info.start_hour + '-' + info.end_hour + ' Uhr: ';
+        if (info.status === 'no_window') return tariff === 'standard' ? 'heute keine Viertelstunde im Standardtarif' : 'heute kein Zeitfenster';
+        if (info.status === 'no_spot') return 'Börsenpreis für diese Viertelstunde nicht abrufbar';
+        const clock = (minutes) => String(Math.floor(minutes / 60) % 24).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
+        const prefix = (info.start !== undefined ? 'heute ' + clock(info.start) + '-' + clock(info.end) : 'heute ' + info.start_hour + '-' + info.end_hour) + ' Uhr: ';
         // Börse brutto UND netto: andere Apps (z.B. Tibber) zeigen den Spotpreis netto, die Summe rechnet mit brutto.
         const spot = 'Börse ' + fmt(info.spot_ct) + ' brutto (' + fmt(info.spot_ct_netto) + ' netto)';
         if (info.fixed_ct === null || info.fixed_ct === undefined) {
@@ -3321,7 +3322,7 @@ function buildNetzentgeltTariffPreviews(fields) {
         for (const [tariff, line] of Object.entries(lines)) {
             line.textContent = result.ok
                 ? describe(tariff, (result.tariffs || {})[tariff])
-                : 'Börsenpreis ist derzeit nicht abrufbar (Awattar). Bitte später erneut prüfen.';
+                : 'Börsenpreis ist derzeit nicht abrufbar. Bitte später erneut prüfen.';
         }
     }
 
@@ -3336,7 +3337,7 @@ function buildNetzentgeltTariffPreviews(fields) {
 // Pruefzeile fuer den dynamischen Stromtarif. getSurcharge() liefert den aktuell im Feld
 // stehenden fixen Anteil in Cent (live, auch waehrend des Tippens) oder null. Ruft
 // /electricity/price-preview ab und zeigt NUR den Gesamtpreis (Boerse + fixer Anteil) der
-// aktuellen Stunde - die Strombörse (Awattar) stellt keine 15-Minuten-Preise bereit.
+// aktuellen Viertelstunde.
 function buildElectricityPricePreview(getSurcharge) {
     const box = document.createElement('div');
     box.className = 'electricityPricePreview';
@@ -3375,7 +3376,7 @@ function buildElectricityPricePreview(getSurcharge) {
             const p = document.createElement('p');
             p.className = 'electricityHint';
             p.textContent = (state && state.reason === 'no_spot')
-                ? 'Börsenpreis ist derzeit nicht abrufbar (Awattar). Bitte später erneut prüfen.'
+                ? 'Börsenpreis ist derzeit nicht abrufbar. Bitte später erneut prüfen.'
                 : 'Der Gesamtpreis konnte nicht berechnet werden.';
             box.appendChild(p);
             return;
@@ -3385,7 +3386,7 @@ function buildElectricityPricePreview(getSurcharge) {
         now.className = 'electricityPriceNow';
         const label = document.createElement('span');
         label.className = 'electricityPriceNowLabel';
-        label.textContent = 'Stunde ab ' + hhmm(state.hour.start) + ' Uhr';
+        label.textContent = 'Viertelstunde ab ' + hhmm(state.hour.start) + ' Uhr';
         const value = document.createElement('span');
         value.className = 'electricityPriceNowValue';
         value.textContent = fmt(state.hour.total_ct, 1) + ' ct/kWh';
@@ -3393,8 +3394,8 @@ function buildElectricityPricePreview(getSurcharge) {
         box.appendChild(now);
 
         // Netto UND Brutto zeigen: andere Anbieter (z.B. Tibber) weisen ihren "Spotpreis" netto aus,
-        // waehrend awattar (und damit dieses Addon) brutto (inkl. 19% USt., siehe
-        // AWATTAR_VAT_FACTOR in app.py) rechnet - ein reiner Brutto-Wert liess den Boersenpreis im
+        // waehrend dieses Addon brutto (inkl. 19% USt., siehe
+        // SPOT_VAT_FACTOR in app.py) rechnet - ein reiner Brutto-Wert liess den Boersenpreis im
         // Vergleich mit anderen Apps faelschlich viel zu hoch wirken (Nutzer-Feedback).
         const foot = document.createElement('p');
         foot.className = 'electricityPricePreviewFoot';
@@ -8756,6 +8757,13 @@ const CHART_BAND_FRACTION = 0.6;
 const CHART_BAND_FRACTION_SECOND = 0.4;
 
 // Anzahl der Zeitbeschriftungen auf der x-Achse: auf dem Handy weniger, damit sie sich nicht ueberlappen ("Sa, 05 UhrSa, 12 Uhr").
+// Abstand zweier aufeinanderfolgender Labels in ms (stuendliche Charts: 3600000, der Strompreis-Chart: 900000).
+function chartStepMs(labels) {
+    if (!labels || labels.length < 2) return 3600000;
+    const step = new Date(labels[1]).getTime() - new Date(labels[0]).getTime();
+    return step > 0 ? step : 3600000;
+}
+
 function chartXTickCount(n) {
     return Math.min(window.innerWidth <= 700 ? 4 : 6, n);
 }
@@ -9359,7 +9367,7 @@ function buildLineChart(title, unit, labels, values, options = {}) {
         if (options.primaryFine) sliced.primaryFine = filterFineByLabels(options.primaryFine, windowLabels);
         if (options.secondSeries) {
             const s = options.secondSeries;
-            const fromMs = new Date(windowLabels[0]).getTime() - 3600000, toMs = new Date(windowLabels[windowLabels.length - 1]).getTime() + 3600000;
+            const fromMs = new Date(windowLabels[0]).getTime() - chartStepMs(windowLabels), toMs = new Date(windowLabels[windowLabels.length - 1]).getTime() + chartStepMs(windowLabels);
             sliced.secondSeries = {
                 ...s, actual: sliceChartSeries(s.actual, w), forecast: sliceChartSeries(s.forecast, w), values: sliceChartSeries(s.values, w),
                 fine: s.fine ? s.fine.filter(p => p[0] >= fromMs && p[0] <= toMs) : s.fine,
@@ -9371,7 +9379,7 @@ function buildLineChart(title, unit, labels, values, options = {}) {
 }
 
 function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hidden: new Set(), toggle: null}) {
-    const {stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null} = options;
+    const {titleSuffix = '', stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null} = options;
     const width = ctx.chartWidth || 600, height = ctx.chartHeight || CHART_SVG_HEIGHT;
     // presenceForecast reserves an extra strip just above the x-axis labels for the
     // Anwesenheitsprognose overlay bar (see below). secondSeries (optionale zweite Kurve mit
@@ -9392,7 +9400,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     wrapper.className = 'dashboardChart dashboardChartHalf';
     const titleEl = document.createElement('div');
     titleEl.className = 'dashboardChartTitle';
-    titleEl.textContent = title + (subtitle ? ` (${subtitle})` : '');
+    titleEl.textContent = title + (subtitle ? ` (${subtitle})` : '') + titleSuffix;
     appendChartDeactivatedBadge(titleEl, title);
     wrapper.appendChild(titleEl);
 
@@ -9472,6 +9480,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     ctx.scale = {yMin, yMax};
     const yRange = (yMax - yMin) || 1;
     const lastIndex = scaledValues.length - 1 || 1;
+    const stepMs = chartStepMs(labels);  // Abstand der Labels (Stunden- oder Viertelstunden-Raster, z.B. Strompreis-Chart)
 
     // Zweite Kurve mit EIGENER rechter Skala (Nutzer-Vorgabe, siehe secondSeries oben) - unabhaengig
     // von der Hauptreihe skaliert (eigenes Min/Max +10% Puffer, gleiches Muster wie yMin/yMax),
@@ -9528,7 +9537,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
             // Ist in feiner Aufloesung (z.B. 5 Minuten, Punkte [ms, Wert]) durchgezogen, danach ab dem
             // letzten Ist-Punkt gestrichelt mit der stuendlichen Prognose der kommenden Stunden.
             const firstMs2 = new Date(labels[0]).getTime();
-            const xMs = ms => paddingLeft + ((ms - firstMs2) / 3600000 / lastIndex) * plotWidth;
+            const xMs = ms => paddingLeft + ((ms - firstMs2) / stepMs / lastIndex) * plotWidth;
             const yVal2 = v => paddingTop + plotHeight - ((v - yMin2) / yRange2) * plotHeight;
             const binMs = secondSeries.binMs || 300000;
             const parts = [];
@@ -9567,7 +9576,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
                 // reale Werte fortlaufend (5-Minuten-Schritte) statt je Stunde; Farbe nach Richtung ueber eine Stunde
                 const firstMs2 = new Date(labels[0]).getTime();
                 parts.push(fineSeriesMarkup(fine2, {
-                    xOfMs: ms => paddingLeft + ((ms - firstMs2) / 3600000 / lastIndex) * plotWidth,
+                    xOfMs: ms => paddingLeft + ((ms - firstMs2) / stepMs / lastIndex) * plotWidth,
                     yOf: v => paddingTop + plotHeight - ((v - yMin2) / yRange2) * plotHeight,
                     colorFor: (vPrev, v) => {
                         if (!secondSeries.slopeColors) return color2;
@@ -9710,7 +9719,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
         if (!hideFine) {
             const fineAreaParts = [];
             lineMarkup += fineSeriesMarkup(fineP, {
-                xOfMs: ms => paddingLeft + ((ms - firstMs) / 3600000 / lastIndex) * plotWidth,
+                xOfMs: ms => paddingLeft + ((ms - firstMs) / stepMs / lastIndex) * plotWidth,
                 yOf: yPrimary,
                 stepped,
                 colorFor: (vPrev, v) => (stepped ? 'var(--color-accent)' : colorForSlope(vPrev, v)),
@@ -9751,7 +9760,9 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     const tickIndices = [...new Set(Array.from({length: tickCount}, (_, i) => Math.round(i * lastIndex / (tickCount - 1 || 1))))];
     const xLabels = tickIndices.map(i => {
         const x = (paddingLeft + (i / lastIndex) * plotWidth).toFixed(1);
-        const text = new Date(labels[i]).toLocaleString('de-DE', {weekday: 'short', hour: '2-digit'}).replace('.', '');
+        const tickDate = new Date(labels[i]);
+        // Viertelstunden-Raster (Strompreis-Chart): Ticks auf Viertelstunden zeigen die Minuten mit (14:15), volle Stunden wie bisher (14)
+        const text = tickDate.toLocaleString('de-DE', tickDate.getMinutes() ? {weekday: 'short', hour: '2-digit', minute: '2-digit'} : {weekday: 'short', hour: '2-digit'}).replace('.', '');
         return `<text x="${x}" y="${height - 6}" fill="var(--color-text-secondary)" text-anchor="${i === lastIndex ? 'end' : 'middle'}">${text}</text>`;
     }).join('');
 
@@ -9825,7 +9836,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     let nowMarkup = '';
     const nowMs = Date.now();
     const firstLabelMs = new Date(labels[0]).getTime();
-    const nowIndex = Math.round((nowMs - firstLabelMs) / 3600000);
+    const nowIndex = Math.round((nowMs - firstLabelMs) / stepMs);
     if (nowIndex >= 0 && nowIndex <= lastIndex) {
         // Dauerhaft sichtbarer Punkt mit Ring auf der Kurve (siehe nowDotSvg) - kein senkrechter Strich mehr.
         // Hauptkurve mit feinen Ist-Punkten (z.B. Heizung-Soll als Treppe): der Punkt sitzt auf dem LETZTEN Ist-Punkt (aktueller Wert, bei
@@ -9834,7 +9845,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
         let primaryNowPoint = points[nowIndex];
         if (fineP.length >= 2) {
             const [lastFineMs, lastFineValue] = fineP[fineP.length - 1];
-            const fineX = paddingLeft + ((lastFineMs + 150000 - firstLabelMs) / 3600000 / lastIndex) * plotWidth;
+            const fineX = paddingLeft + ((lastFineMs + 150000 - firstLabelMs) / stepMs / lastIndex) * plotWidth;
             if (Math.abs(nowMs - lastFineMs) <= 5400000 && fineX >= paddingLeft && fineX <= width - paddingRight) {
                 primaryNowPoint = [fineX, yPrimary(lastFineValue)];
             }
@@ -10238,7 +10249,9 @@ function buildForecastActualChartImpl(title, unit, labels, forecast, actual, {de
     const tickIndices = [...new Set(Array.from({length: tickCount}, (_, i) => Math.round(i * lastIndex / (tickCount - 1 || 1))))];
     const xLabels = tickIndices.map(i => {
         const x = xFor(i).toFixed(1);
-        const text = new Date(labels[i]).toLocaleString('de-DE', {weekday: 'short', hour: '2-digit'}).replace('.', '');
+        const tickDate = new Date(labels[i]);
+        // Viertelstunden-Raster (Strompreis-Chart): Ticks auf Viertelstunden zeigen die Minuten mit (14:15), volle Stunden wie bisher (14)
+        const text = tickDate.toLocaleString('de-DE', tickDate.getMinutes() ? {weekday: 'short', hour: '2-digit', minute: '2-digit'} : {weekday: 'short', hour: '2-digit'}).replace('.', '');
         return `<text x="${x}" y="${height - 6}" fill="var(--color-text-secondary)" text-anchor="${i === lastIndex ? 'end' : 'middle'}">${text}</text>`;
     }).join('');
 
@@ -12390,13 +12403,21 @@ async function loadDashboardImpl() {
         // Optimierungslauf, nicht an Mitternacht, und schneidet Stunden vor 'jetzt' sogar explizit ab
         // (siehe dortigen "skip"-Kommentar). Eigene, an Mitternacht verankerte Endpunkte, best-effort
         // mit Rueckfall auf die alten (nur-Prognose-)Felder aus data.
-        let strompreisLabels = data.labels, strompreisValues = data.p_buy, strompreisDashedFromIndex = null;
+        let strompreisLabels = data.labels, strompreisValues = data.p_buy, strompreisDashedFromIndex = null, spotPriceSource = null;
         try {
             const strompreisData = await getJson(insideHomeAssistant + '/dashboard/strompreis');
             if (strompreisData.status === 'success' && strompreisData.labels.length > 0) {
-                strompreisLabels = strompreisData.labels;
-                strompreisValues = strompreisData.p_buy;
-                strompreisDashedFromIndex = strompreisData.knownHours ?? null;
+                if ((strompreisData.p_buy_quarters || []).length > 0) {
+                    // Viertelstunden-Raster: der Strompreis-Chart zeigt die 15-Minuten-Preise (der Optimierer rechnet weiter stuendlich)
+                    strompreisLabels = strompreisData.quarterLabels;
+                    strompreisValues = strompreisData.p_buy_quarters;
+                    strompreisDashedFromIndex = strompreisData.knownQuarters ?? null;
+                } else {
+                    strompreisLabels = strompreisData.labels;
+                    strompreisValues = strompreisData.p_buy;
+                    strompreisDashedFromIndex = strompreisData.knownHours ?? null;
+                }
+                spotPriceSource = strompreisData.source || null;
             }
         } catch (err) {
             console.log(err);
@@ -12432,11 +12453,14 @@ async function loadDashboardImpl() {
                 const optByMs = new Map((data.comparison_labels || []).map((l, k) => [new Date(l).getTime(), (data.comparison_opt_grid_import || [])[k]]));
                 // Stundenwerte fuer Tooltip/Skalierung: Ist = Mittel der 5-Minuten-Schritte der Stunde (fuer die
                 // laufende und vergangene Stunden), Prognose = Shyft-Plan fuer die Stunden danach.
+                const slotMs = labelMs.length > 1 ? labelMs[1] - labelMs[0] : 3600000;  // Stunden- oder Viertelstunden-Raster
                 const actual = labelMs.map(ms => {
-                    const bins = gridFinePoints.filter(p => p[0] >= ms && p[0] < ms + 3600000);
+                    const bins = gridFinePoints.filter(p => p[0] >= ms && p[0] < ms + slotMs);
                     return bins.length ? bins.reduce((a, p) => a + p[1], 0) / bins.length : null;
                 });
-                const forecast = labelMs.map((ms, k) => (actual[k] === null && ms > lastFineMs && Number.isFinite(optByMs.get(ms)) ? optByMs.get(ms) : null));
+                // Der Optimierer-Plan ist stuendlich: im Viertelstunden-Raster gilt der Stundenwert fuer alle vier Viertelstunden.
+                const optAt = ms => optByMs.get(ms - ms % 3600000);
+                const forecast = labelMs.map((ms, k) => (actual[k] === null && ms > lastFineMs && Number.isFinite(optAt(ms)) ? optAt(ms) : null));
                 secondSeries = {
                     label: 'Strombezug/Einspeisung', unit: 'kW', decimals: 1, color: 'var(--color-text-secondary)',
                     actual, forecast, fine: gridFinePoints.length >= 2 ? gridFinePoints : null, binMs: usageFineBinMs, signed: true,
@@ -12448,13 +12472,14 @@ async function loadDashboardImpl() {
                 primaryLabel: 'Strompreis',
                 secondSeries,
             subtitle: 'Bezug',
+            titleSuffix: spotPriceSource ? ' *)' : '',
             stepped: true,
             valueScale: 100,
             decimals: 0,
             // extremeThreshold/-Color: Nutzer-Vorgabe, sehr teure Stunden (>80 Cent) zusaetzlich
             // zum normalen "teuer"-Rot (>40 Cent) farblich abheben, statt gleich auszusehen.
             colorBands: {extremeThreshold: 80, extremeColor: '#8e24aa', highThreshold: 40, highColor: 'var(--color-error)', lowThreshold: 25, lowColor: 'var(--color-accent)', midColor: 'var(--color-text-secondary)'},
-            // Nutzer-Vorgabe: alle veroeffentlichten Awattar-Werte durchgezogen zeichnen (auch in der
+            // Nutzer-Vorgabe: alle veroeffentlichten Boersenwerte durchgezogen zeichnen (auch in der
             // Zukunft - die sind bekannt, keine Prognose), erst danach gestrichelt.
             dashedFromIndex: strompreisDashedFromIndex,
         });
@@ -12706,6 +12731,14 @@ async function loadDashboardImpl() {
                 'Dein Stromverbrauch', 'kWh', data.comparison_labels, data.comparison_opt_usage || [], data.comparison_base_usage || [],
                 {decimals: 1, summary: data.usage_summary, badgeLabel: 'Differenz', actualValues: data.actual_usage || [], chartKey: 'verbrauchVergleich',
                  actualFine: usageFinePoints.map(([ms, v]) => [new Date(ms).toISOString(), v])}));
+        }
+        // Quellenangabe der Boersenpreise (Lizenz CC BY 4.0), klein ganz unten - bei jedem Refresh ans Ende gerueckt, falls spaeter weitere Widgets dazukommen.
+        if (spotPriceSource) {
+            const sourceEl = document.createElement('div');
+            sourceEl.className = 'dashboardSourceNote';
+            sourceEl.textContent = '*) ' + spotPriceSource;
+            updateOrAppendDashboardWidget(container, 'spotPriceSource', sourceEl);
+            container.appendChild(sourceEl);
         }
     } catch (err) {
         console.log(err);
