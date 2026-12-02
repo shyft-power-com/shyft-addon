@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.423
+
+* **Verlauf: Der Geräte-Filter heißt jetzt „Auto“ statt „Wallbox“.**
+
 ## 0.0.45.422
 
 * **Viertelstunden-Steuerung ist immer aktiv.** Die Option zum Ab- und Anschalten (`quarterHourControl`) ist komplett entfernt; Auto laden, Warmwasser und Heizung steuern immer viertelstündlich.

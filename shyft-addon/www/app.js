@@ -8065,6 +8065,7 @@ function shyftActionDeviceKey(action) {
 }
 function shyftDeviceLabel(key) {
     if (key === 'sonstige') return 'Sonstige';
+    if (key === 'wallbox') return 'Auto';  // Auto-Aktionen (laden) - im Verlauf-Filter "Auto" statt "Wallbox"
     const section = INTEGRATION_SECTIONS.find(s => s.key === key);
     return section ? section.label : key;
 }
