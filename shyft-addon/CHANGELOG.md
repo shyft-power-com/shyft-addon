@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.424
+
+* **Auto laden: Das Aktions-Log ist kürzer.** Bei der Viertelstunden-Steuerung steht nur noch die Zeile „Viertelstunden-Plan (preisoptimiert): …“ im Log; die Einzelmeldungen zu Pausieren, Fortsetzen und Ladekontrolle entfallen (Fehler werden weiterhin protokolliert).
+
 ## 0.0.45.423
 
 * **Verlauf: Der Geräte-Filter heißt jetzt „Auto“ statt „Wallbox“.**

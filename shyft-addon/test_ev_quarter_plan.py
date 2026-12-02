@@ -83,18 +83,16 @@ def test_apply_pauses_resumes_and_adjusts(env):
 
     assert app._apply_ev_quarter_plan(action, T0 + 20 * 60 * 1000, {})        # 12:20 -> Viertelstunde 12:15: pausiert
     assert calls[-1] == ("stop", None) and action["_qp"]["on"] is False
-    assert "pausiert" in action["Log"]
+    assert "Log" not in action  # Einzelwechsel stehen nicht im Log (nur der Stundenplan)
 
     assert not app._apply_ev_quarter_plan(action, T0 + 25 * 60 * 1000, {})    # nochmal in derselben Viertelstunde: nichts zu tun
     assert len(calls) == 1
 
     assert app._apply_ev_quarter_plan(action, T0 + 31 * 60 * 1000, {})        # 12:30 -> 5 kW: fortsetzen
     assert calls[-1] == ("start", 5.0) and action["_qp"] == {"on": True, "kw": 5.0, "logged_hour": T0}
-    assert "fortgesetzt" in action["Log"]
 
     assert app._apply_ev_quarter_plan(action, T0 + 46 * 60 * 1000, {})        # 12:45 -> 8 kW, gleiche Phasenzahl: nur Leistung
     assert calls[-1] == ("adjust", 8.0)
-    assert "von 5,0 auf 8,0 kW" in action["Log"]
 
 
 def test_apply_phase_change_restarts(env):

@@ -10382,12 +10382,10 @@ def handle_shyft_action_start(action, actions_enabled, config):
                 # beginnt das Laden erst mit der naechsten aktiven Viertelstunde (apply_ev_quarter_plans im 15-Minuten-Poll).
                 hour_ms = int(now_ms) // 3600000 * 3600000
                 action["_qp"] = {"on": quarter_kw > 0, "kw": max(quarter_kw, 0.0), "logged_hour": hour_ms}
-                _append_action_log(action, f"Viertelstunden-Plan: {_quarter_plan_text(action['Quarter Plan'], hour_ms)}")
+                _append_action_log(action, f"Viertelstunden-Plan (preisoptimiert): {_quarter_plan_text(action['Quarter Plan'], hour_ms)}")
                 if quarter_kw > 0:
                     target = quarter_kw
                     execute_car_charge_start(target)
-                else:
-                    _append_action_log(action, "Start pausiert: die laufende Viertelstunde ist teurer, das Laden beginnt in einer günstigeren")
             print(f"[Shyft] Start ausgefuehrt fuer '{label}' (Ziel: {target} kW).")
             _note_action_outcome(label, "gestartet")
         except Exception as e:
@@ -10728,6 +10726,8 @@ def _is_ev_pv_surplus(output_row):
 QUARTER_CONTROL_ACTION_NAMES = {"Auto laden", "Warmwasser", "Heizung Soll-Temperatur"}
 # Hoechstens so viele Wechsel "laedt"/"pausiert" je Stunde (schont Wallbox und Auto)
 EV_QUARTER_MAX_SWITCHES = 2
+# Grund der Ladekontroll-Pause in einer pausierten Viertelstunde des Plans (wird nicht extra ins Aktions-Log geschrieben)
+QUARTER_PAUSE_REASON = "Viertelstunde pausiert (Viertelstunden-Plan)"
 # Ab diesem Preissprung (EUR/kWh) zwischen zwei Viertelstunden innerhalb einer Stunde teilt die Heizung die Stunde auf (siehe compute_heizung_actions)
 HEIZUNG_PRICE_JUMP_EUR = 0.04
 # Warmwasser: um hoechstens so viele Viertelstunden (15/30 Minuten) wird der Start verschoben - nie auf die letzte Viertelstunde
@@ -10880,19 +10880,17 @@ def _apply_ev_quarter_plan(action, now_ms, config):
         text = _quarter_plan_text(plan, hour_ms)
         state["logged_hour"] = hour_ms
         if text:
-            _append_action_log(action, f"Viertelstunden-Plan: {text}")
+            _append_action_log(action, f"Viertelstunden-Plan (preisoptimiert): {text}")
             changed = True
     try:
         if kw <= 0:
             if was_on:
                 execute_car_charge_stop()
                 state.update({"on": False, "kw": 0.0})
-                _append_action_log(action, f"Viertelstunde {quarter_text}: Laden pausiert (teurere Viertelstunde, die Energie wird auf günstigere umgelegt)")
                 changed = True
         elif not was_on:
             execute_car_charge_start(kw)
             state.update({"on": True, "kw": kw})
-            _append_action_log(action, f"Viertelstunde {quarter_text}: Laden mit {_fmt_kw(kw)} kW fortgesetzt")
             changed = True
         elif old_kw is None or abs(old_kw - kw) > 0.05:
             if old_kw is not None and old_kw > 0 and _ev_phases(old_kw) == _ev_phases(kw):
@@ -10900,7 +10898,6 @@ def _apply_ev_quarter_plan(action, now_ms, config):
             else:
                 execute_car_charge_start(kw)  # Phasenwechsel: stoppt/startet selbst (siehe needs_stop_before_phase_change)
             state["kw"] = kw
-            _append_action_log(action, f"Viertelstunde {quarter_text}: Leistung von {_fmt_kw(old_kw or 0.0)} auf {_fmt_kw(kw)} kW geändert")
             changed = True
     except Exception as e:
         print(f"[Shyft] Auto laden: Viertelstunden-Umstellung auf {kw} kW fehlgeschlagen: {e!r}")
@@ -11333,11 +11330,17 @@ def _ev_check_computed_action(action, config, live_kw, paused_reason, now_ms, ch
     if quarter_kw is not None:
         # Viertelstunden-Plan: Soll ist die Leistung der laufenden Viertelstunde; in einer pausierten Viertelstunde wird nicht auf Laden geprueft
         if quarter_kw <= 0:
-            paused_reason = paused_reason or "Viertelstunde pausiert (Viertelstunden-Plan)"
+            paused_reason = paused_reason or QUARTER_PAUSE_REASON
         else:
             target_kw = quarter_kw
+    was_quarter_paused = state.get("paused") == QUARTER_PAUSE_REASON
     result = ev_charge_check_step(state, target_kw, live_kw, paused_reason, now_ms, action.get("Date Start"), action.get("Date End"), check_deviation, _read_mapped_raw_state(config, "wallbox_plugged"))
     for message in result["messages"]:
+        # Die planmaessige Pause einer Viertelstunde steht schon im Viertelstunden-Plan - kein Extra-Logeintrag fuer Pause/Fortsetzen der Ladekontrolle
+        if paused_reason == QUARTER_PAUSE_REASON and message.startswith(QUARTER_PAUSE_REASON):
+            continue
+        if was_quarter_paused and not paused_reason and message == "Ladekontrolle läuft wieder":
+            continue
         _append_action_log(action, message)
     if result["retry"]:
         try:
