@@ -189,8 +189,8 @@ def test_monitor_does_not_check_paused_quarter_and_uses_quarter_target(monkeypat
     assert seen["paused"] is None and seen["target"] == 9.0
 
 
-def test_quarter_control_flag_defaults_on_and_can_be_switched_off():
+def test_quarter_control_is_always_on_for_supported_actions():
     assert app.is_quarter_control_enabled({}, "Auto laden")
-    assert not app.is_quarter_control_enabled({"quarterHourControl": {"car_charge_start": False}}, "Auto laden")
-    assert app.is_quarter_control_enabled({"quarterHourControl": {"car_charge_start": False}}, "Warmwasser")
+    assert app.is_quarter_control_enabled({"quarterHourControl": {"car_charge_start": False}}, "Auto laden")
+    assert app.is_quarter_control_enabled({}, "Warmwasser")
     assert not app.is_quarter_control_enabled({}, "Batterie netzladen")

@@ -10720,13 +10720,12 @@ def _is_ev_pv_surplus(output_row):
 
 # ============================================================================
 # Viertelstunden-Steuerung INNERHALB einer vom Optimierer berechneten Stunde (siehe quarter_plan.py): der Optimierer rechnet weiter stuendlich, die
-# Aktionen verteilen ihre Energie bzw. ihren Start auf die guenstigsten Viertelstunden. Je Aktionstyp per Schalter (config "quarterHourControl",
-# Standard: an) abschaltbar. Die Energie je Stunde bleibt exakt wie geplant; der Gewinn gegenueber dem Stundenmittelpreis fliesst in die Ersparnis der
-# Aktion ein (kein eigenes Feld) und steht im Log.
+# Aktionen verteilen ihre Energie bzw. ihren Start auf die guenstigsten Viertelstunden. Die Energie je Stunde bleibt exakt wie geplant; der Gewinn gegenueber dem Stundenmittelpreis fliesst in die Ersparnis der
+# Aktion ein (kein eigenes Feld) und steht im Log. Immer aktiv (kein Schalter).
 # ============================================================================
 
-# Aktionstyp -> Schluessel in config["quarterHourControl"] (Spiegel von QUARTER_CONTROL_CARD_KEYS in www/app.js)
-QUARTER_CONTROL_TOGGLE_KEYS = {"Auto laden": "car_charge_start", "Warmwasser": "hot_water", "Heizung Soll-Temperatur": "heating_target_temp"}
+# Aktionstypen mit Viertelstunden-Steuerung
+QUARTER_CONTROL_ACTION_NAMES = {"Auto laden", "Warmwasser", "Heizung Soll-Temperatur"}
 # Hoechstens so viele Wechsel "laedt"/"pausiert" je Stunde (schont Wallbox und Auto)
 EV_QUARTER_MAX_SWITCHES = 2
 # Ab diesem Preissprung (EUR/kWh) zwischen zwei Viertelstunden innerhalb einer Stunde teilt die Heizung die Stunde auf (siehe compute_heizung_actions)
@@ -10740,9 +10739,8 @@ DHW_SHIFT_MAX_PV_SHARE = 0.3
 
 
 def is_quarter_control_enabled(config, action_name):
-    "True, wenn fuer diesen Aktionstyp die Viertelstunden-Steuerung vorgesehen UND nicht abgeschaltet ist (Standard: an)."
-    key = QUARTER_CONTROL_TOGGLE_KEYS.get(action_name)
-    return key is not None and (config.get("quarterHourControl") or {}).get(key, True) is not False
+    "True, wenn fuer diesen Aktionstyp die Viertelstunden-Steuerung vorgesehen ist (immer aktiv, nicht abschaltbar)."
+    return action_name in QUARTER_CONTROL_ACTION_NAMES
 
 
 def _action_quarter_prices(config, start, hours):

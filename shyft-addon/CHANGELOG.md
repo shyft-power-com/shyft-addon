@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.422
+
+* **Viertelstunden-Steuerung ist immer aktiv.** Die Option zum Ab- und Anschalten (`quarterHourControl`) ist komplett entfernt; Auto laden, Warmwasser und Heizung steuern immer viertelstündlich.
+
 ## 0.0.45.421
 
 * **Geräte­steuerung: Die „¼ h“-Häkchen sind wieder entfernt.**

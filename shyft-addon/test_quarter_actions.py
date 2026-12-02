@@ -90,12 +90,6 @@ def test_compute_heizung_default_temperature_segment_creates_no_action(monkeypat
     assert 2 not in result and (2, 2) not in result
 
 
-def test_compute_heizung_flag_off_keeps_hourly_actions(monkeypatch):
-    prices = _prices([FLAT, FLAT, JUMP_UP_AT_30, FLAT])
-    result = _heizung(monkeypatch, [22, 22, 23, 24], prices, {**CONFIG, "quarterHourControl": {"heating_target_temp": False}})
-    assert (2, 2) not in result and result[2]["Target Value"] == 23
-
-
 def _dhw_rows(hours_with_dhw, count=6, pv_hp=0.0):
     rows = []
     for i in range(count):
@@ -145,11 +139,9 @@ def test_dhw_current_hour_is_never_shifted(monkeypatch):
     assert action["Status"] == "aktiv" and action["Date End"] == START_MS + HOUR
 
 
-def test_dhw_pv_hours_are_not_shifted_and_flag_off(monkeypatch):
+def test_dhw_pv_hours_are_not_shifted(monkeypatch):
     prices = _prices([FLAT, FLAT, CHEAP_AFTER_30, [0.12] * 4, FLAT, FLAT])
     assert _dhw(monkeypatch, {2}, prices, pv_hp=1.0)[2]["Date Start"] == START_MS + 2 * HOUR
-    off = _dhw(monkeypatch, {2}, prices, {"quarterHourControl": {"hot_water": False}})[2]
-    assert off["Date Start"] == START_MS + 2 * HOUR
 
 
 def test_dhw_without_prices_is_unchanged(monkeypatch):

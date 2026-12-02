@@ -1046,7 +1046,6 @@ async function saveConfigurationNow() {
         "actorMappings": actorValues,
         "integrationMappings": integrationValues,
         "actionTypeEnabled": actionTypeEnabled,
-        "quarterHourControl": configData["quarterHourControl"] || {},
         "controlVariant": controlVariant,
         "carChargeRecipe": carChargeRecipe,
         "hotWaterRecipe": hotWaterRecipe,
