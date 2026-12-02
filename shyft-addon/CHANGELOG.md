@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.421
+
+* **Geräte­steuerung: Die „¼ h“-Häkchen sind wieder entfernt.**
+
 ## 0.0.45.420
 
 * **Börsenpreise jetzt in Viertelstunden (Quelle: Energy-Charts statt Awattar).** Der Börsen-Strompreis kommt von Energy-Charts (Fraunhofer ISE, Daten der Bundesnetzagentur | SMARD.de, CC BY 4.0) in 15-Minuten-Auflösung. Der Stundenpreis für den Optimierer ist der Durchschnitt der vier Viertelstundenpreise (identisch zum bisherigen Awattar-Stundenpreis); Optimierer-Eingabe, Brutto-/Netto-Rechnung, Aufschläge und Bubbles Preisprognose jenseits des veröffentlichten Fensters bleiben unverändert. Die Quelle steht klein unten auf dem Dashboard.
