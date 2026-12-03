@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.427
+
+* **Heizung Soll-Temperatur: Aufteilung bei Preissprüngen innerhalb der Stunde liefert jetzt keine Zacken mehr.** Springt der Preis um :15 oder :30, gilt davor der Sollwert, mit dem die Vorstunde geendet hat, danach der Sollwert der Stunde selbst. Springt er um :45, gilt davor der Sollwert der Stunde, danach der der Folgestunde. Bisher nahmen zwei benachbarte Stunden mit Sprung jeweils die Werte der Nachbarstunde (z. B. 22 → 20 → 21 → 19 °C statt 22 → 21 → 20 → 19 °C). Jetzt folgt der Verlauf der Reihenfolge der Optimierer-Werte.
+
 ## 0.0.45.426
 
 * **Dashboard: Das *) zur Quellenangabe der Börsenpreise steht jetzt hinter „Strompreis“ in der Legende statt in der Chart-Überschrift.**

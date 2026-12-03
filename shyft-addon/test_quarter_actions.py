@@ -48,33 +48,45 @@ def test_segments_without_jump_are_one_hour():
     assert app._heizung_segments(1, [21, 23, 19], _prices([FLAT, FLAT, FLAT])) == [(0, 4, 23)]
 
 
-def test_segments_split_at_the_jump_and_follow_neighbour_levels():
+def test_segments_early_jump_uses_previous_end_before_and_own_value_after():
     targets = [21, 19, 23, 22]
     prices = _prices([FLAT, FLAT, JUMP_UP_AT_30, FLAT])
-    assert app._heizung_segments(2, targets, prices) == [(0, 2, 19), (2, 4, 22)]
+    assert app._heizung_segments(2, targets, prices) == [(0, 2, 19), (2, 4, 23)]
+    # Vorstunde endete mit einem anderen Wert (z. B. Sprung um :45 in der Vorstunde): der gilt vor dem Sprung
+    assert app._heizung_segments(2, targets, prices, prev_end=20) == [(0, 2, 20), (2, 4, 23)]
 
 
-def test_segments_jump_at_15_and_45():
+def test_segments_jump_at_15_early_and_at_45_late():
     targets = [21, 19, 23, 22]
-    assert app._heizung_segments(2, targets, _prices([FLAT, FLAT, [0.30, 0.20, 0.20, 0.20], FLAT])) == [(0, 1, 19), (1, 4, 22)]
-    assert app._heizung_segments(2, targets, _prices([FLAT, FLAT, [0.30, 0.30, 0.30, 0.40], FLAT])) == [(0, 3, 19), (3, 4, 22)]
+    assert app._heizung_segments(2, targets, _prices([FLAT, FLAT, [0.30, 0.20, 0.20, 0.20], FLAT])) == [(0, 1, 19), (1, 4, 23)]
+    assert app._heizung_segments(2, targets, _prices([FLAT, FLAT, [0.30, 0.30, 0.30, 0.40], FLAT])) == [(0, 3, 23), (3, 4, 22)]
+
+
+def test_segments_chain_of_jumps_is_monotonic():
+    # Optimierer 22, 21, 20, 19; Sprung um :45 in Stunde 1 und um :30 in Stunde 2
+    targets = [22, 21, 20, 19]
+    prices = _prices([FLAT, [0.30, 0.30, 0.30, 0.40], JUMP_UP_AT_30, FLAT])
+    seg1 = app._heizung_segments(1, targets, prices, prev_end=22)
+    assert seg1 == [(0, 3, 21), (3, 4, 20)]
+    assert app._heizung_segments(2, targets, prices, prev_end=seg1[-1][2]) == [(0, 4, 20)]
 
 
 def test_segments_small_jump_ignored_and_current_hour_never_split_and_equal_neighbours_collapse():
     assert app._heizung_segments(1, [21, 23, 19], _prices([FLAT, [0.30, 0.30, 0.33, 0.33], FLAT])) == [(0, 4, 23)]
     assert app._heizung_segments(0, [23, 19], _prices([JUMP_UP_AT_30, FLAT])) == [(0, 4, 23)]
-    assert app._heizung_segments(1, [19, 23, 19], _prices([FLAT, JUMP_UP_AT_30, FLAT])) == [(0, 4, 19)]
+    assert app._heizung_segments(1, [23, 23, 19], _prices([FLAT, JUMP_UP_AT_30, FLAT])) == [(0, 4, 23)]
+    assert app._heizung_segments(1, [21, 19, 19], _prices([FLAT, [0.30, 0.30, 0.30, 0.40], FLAT])) == [(0, 4, 19)]
     assert app._heizung_segments(1, [21, 23, 19], None) == [(0, 4, 23)]
 
 
 def test_compute_heizung_splits_the_hour_into_two_actions(monkeypatch):
-    # Stunde 2: Preissprung um :30 -> Sollwert der Vorstunde (19 = Standard 21? nein: 22) vor, der der Folgestunde (24) danach
+    # Stunde 2: Preissprung um :30 -> davor der Endwert der Vorstunde (22), danach der Wert der Stunde selbst (23)
     prices = _prices([FLAT, FLAT, JUMP_UP_AT_30, FLAT])
     result = _heizung(monkeypatch, [22, 22, 23, 24], prices)
     first, second = result[2], result[(2, 2)]
     hour2 = START_MS + 2 * HOUR
     assert (first["Date Start"], first["Date End"], first["Target Value"]) == (hour2, hour2 + 2 * Q, 22)
-    assert (second["Date Start"], second["Date End"], second["Target Value"]) == (hour2 + 2 * Q, hour2 + 4 * Q, 24)
+    assert (second["Date Start"], second["Date End"], second["Target Value"]) == (hour2 + 2 * Q, hour2 + 4 * Q, 23)
     assert first["_id"] == app._heizung_action_id(START + timedelta(hours=2))
     assert second["_id"] == f"{app.HEIZUNG_ID_PREFIX}_{hour2 + 2 * Q}"
     assert first["Energy (electr)"] == pytest.approx(0.5) and second["Energy (electr)"] == pytest.approx(0.5)
@@ -85,9 +97,22 @@ def test_compute_heizung_splits_the_hour_into_two_actions(monkeypatch):
 
 
 def test_compute_heizung_default_temperature_segment_creates_no_action(monkeypatch):
-    prices = _prices([FLAT, FLAT, JUMP_UP_AT_30, FLAT])
-    result = _heizung(monkeypatch, [22, 21, 23, 21], prices)  # Vorstunde = Standard (21), Folgestunde = Standard
-    assert 2 not in result and (2, 2) not in result
+    # Sprung um :30: davor Endwert der Vorstunde (Standard 21 -> keine Aktion), danach 23
+    result = _heizung(monkeypatch, [22, 21, 23, 21], _prices([FLAT, FLAT, JUMP_UP_AT_30, FLAT]))
+    assert 2 not in result and result[(2, 2)]["Target Value"] == 23
+    # Sprung um :45: davor 23, danach Folgestunde = Standard 21 -> keine Aktion
+    result = _heizung(monkeypatch, [22, 21, 23, 21], _prices([FLAT, FLAT, [0.30, 0.30, 0.30, 0.40], FLAT]))
+    assert result[2]["Target Value"] == 23 and (2, 3) not in result
+
+
+def test_compute_heizung_adjacent_jumps_follow_the_optimizer_order(monkeypatch):
+    # Optimierer 22, 21, 20 (= Standard), 19; Sprung um :45 in Stunde 1, um :30 in Stunde 2: 22, 21 bis :45, dann 20 (Standard, keine Aktion), dann 19
+    prices = _prices([FLAT, [0.30, 0.30, 0.30, 0.40], JUMP_UP_AT_30, FLAT])
+    result = _heizung(monkeypatch, [22, 21, 20, 19], prices, config={"hpHeatingTargetTempMin": 20})
+    assert result[0]["Target Value"] == 22
+    assert result[1]["Target Value"] == 21 and result[1]["Date End"] == START_MS + HOUR + 3 * Q
+    assert 2 not in result and (1, 3) not in result
+    assert result[3]["Target Value"] == 19
 
 
 def _dhw_rows(hours_with_dhw, count=6, pv_hp=0.0):

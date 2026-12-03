@@ -11686,6 +11686,7 @@ def compute_heizung_actions(config, output_rows, input_rows, start, optimizer_ru
     # (ebenfalls gerundete) Standard-Temperatur, gibt es keine Aktion.
     targets = [_round_half_up(max(target_min, min(HEIZUNG_TARGET_MAX_C, _safe_float(r.get("T_i_Target"))))) for r in output_rows]
     quarter_prices = _action_quarter_prices(config, start, row_count) if is_quarter_control_enabled(config, HEIZUNG_ACTION_NAME) else None
+    prev_end = None  # Sollwert, mit dem die Vorstunde endete (fuer Spruenge um :15/:30, siehe _heizung_segments)
     for i in range(row_count):
         output_row = output_rows[i]
         is_current_hour = (i == 0)
@@ -11694,7 +11695,9 @@ def compute_heizung_actions(config, output_rows, input_rows, start, optimizer_ru
         t_i = _safe_float(output_row.get("T_i"))
         hp_fh = _safe_float(output_row.get("HP_FH"))
 
-        for q_from, q_to, target_value in _heizung_segments(i, targets, quarter_prices):
+        segments = _heizung_segments(i, targets, quarter_prices, prev_end)
+        prev_end = segments[-1][2]
+        for q_from, q_to, target_value in segments:
             if target_value == default_temp:
                 continue  # Standard-Temperatur: keine Aktion noetig (siehe Docstring)
             date_start_ms = int(datetime.now(timezone.utc).timestamp() * 1000) if (is_current_hour and q_from == 0) else hour_ms + q_from * QUARTER_MS
@@ -11728,20 +11731,28 @@ def compute_heizung_actions(config, output_rows, input_rows, start, optimizer_ru
     return result
 
 
-def _heizung_segments(i, targets, quarter_prices):
+def _heizung_segments(i, targets, quarter_prices, prev_end=None):
     """Abschnitte [(von_viertelstunde, bis_viertelstunde, Sollwert)] der Stunde i fuer "Heizung Soll-Temperatur". Normal ein Abschnitt mit dem Sollwert der Stunde.
     Springt der Preis INNERHALB der Stunde um mehr als HEIZUNG_PRICE_JUMP_EUR zwischen zwei Viertelstunden (typisch bei variablen Netzentgelten, Modul 3), ist der
-    Stundenwert des Optimierers ein Mittelwert beider Preisniveaus: dann orientiert sich der Abschnitt VOR dem Sprung am Sollwert der Vorstunde (Niveau davor) und der
-    Abschnitt danach am Sollwert der Folgestunde (Niveau danach) - die Waermepumpe faehrt nicht schon vor dem Preisanstieg hoch bzw. heizt nicht nach einem Abfall zu
-    teuer weiter. Die laufende Stunde (i = 0) wird nicht geteilt."""
+    Stundenwert des Optimierers ein Mittelwert beider Preisniveaus. Die Stunde wird am Sprung geteilt, je nach Lage des Sprungs:
+    - Sprung um :15 oder :30 (frueh in der Stunde): davor gilt der Sollwert, mit dem die Vorstunde ENDETE (prev_end - bei einer ungeteilten Vorstunde deren Wert,
+      bei einer Vorstunde mit Sprung um :45 der Wert ihres zweiten Abschnitts), danach der Sollwert der Stunde selbst.
+    - Sprung um :45 (spaet in der Stunde): davor gilt der Sollwert der Stunde selbst, danach der der Folgestunde.
+    prev_end wird von compute_heizung_actions von vorne nach hinten mitgefuehrt (kein Zirkelbezug); ohne Angabe gilt der Sollwert der Vorstunde. Dadurch kommt
+    jeder Optimierer-Wert nur in seiner Reihenfolge vor: ein Verlauf, der beim Optimierer monoton ist, bleibt es auch mit den Viertelstunden-Abschnitten.
+    Die laufende Stunde (i = 0) wird nicht geteilt."""
     own = targets[i]
     if i == 0 or quarter_prices is None or len(quarter_prices) < 4 * (i + 1):
         return [(0, 4, own)]
     jump_quarter, _ = quarter_plan.largest_price_step(quarter_prices[4 * i:4 * i + 4], HEIZUNG_PRICE_JUMP_EUR)
     if jump_quarter is None:
         return [(0, 4, own)]
-    before = targets[i - 1]
-    after = targets[i + 1] if i + 1 < len(targets) else own
+    if jump_quarter >= 3:
+        before = own
+        after = targets[i + 1] if i + 1 < len(targets) else own
+    else:
+        before = prev_end if prev_end is not None else targets[i - 1]
+        after = own
     if before == after:
         return [(0, 4, before)]
     return [(0, jump_quarter, before), (jump_quarter, 4, after)]
