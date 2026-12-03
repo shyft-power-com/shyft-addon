@@ -9478,7 +9478,7 @@ function buildLineChart(title, unit, labels, values, options = {}) {
 }
 
 function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hidden: new Set(), toggle: null}) {
-    const {titleSuffix = '', stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null} = options;
+    const {legendSuffix = '', stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null} = options;
     const width = ctx.chartWidth || 600, height = ctx.chartHeight || CHART_SVG_HEIGHT;
     // presenceForecast reserves an extra strip just above the x-axis labels for the
     // Anwesenheitsprognose overlay bar (see below). secondSeries (optionale zweite Kurve mit
@@ -9499,7 +9499,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     wrapper.className = 'dashboardChart dashboardChartHalf';
     const titleEl = document.createElement('div');
     titleEl.className = 'dashboardChartTitle';
-    titleEl.textContent = title + (subtitle ? ` (${subtitle})` : '') + titleSuffix;
+    titleEl.textContent = title + (subtitle ? ` (${subtitle})` : '');
     appendChartDeactivatedBadge(titleEl, title);
     wrapper.appendChild(titleEl);
 
@@ -9510,7 +9510,7 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     const legendMode = (secondSeries || curveLegend) ? 'curves' : (dashedFromIndex !== null ? 'actualForecast' : null);
     const legendEntries = [];
     if (legendMode === 'curves') {
-        legendEntries.push(chartLegendEntry(ctx, {id: 'primary', label: primaryLabel || subtitle || title, color: 'var(--color-accent)', style: 'both'}));
+        legendEntries.push(chartLegendEntry(ctx, {id: 'primary', label: (primaryLabel || subtitle || title) + legendSuffix, color: 'var(--color-accent)', style: 'both'}));
         if (secondSeries) legendEntries.push(chartLegendEntry(ctx, {id: 'second', label: secondSeries.label, color: secondSeries.color || 'var(--color-text-secondary)', style: 'both'}));
     } else if (legendMode === 'actualForecast') {
         legendEntries.push(chartLegendEntry(ctx, {id: 'actual', label: 'Ist-Wert', color: 'var(--color-text-secondary)', style: 'solid'}));
@@ -12577,7 +12577,7 @@ async function loadDashboardImpl() {
                 primaryLabel: 'Strompreis',
                 secondSeries,
             subtitle: 'Bezug',
-            titleSuffix: spotPriceSource ? ' *)' : '',
+            legendSuffix: spotPriceSource ? ' *)' : '',
             stepped: true,
             valueScale: 100,
             decimals: 0,

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.426
+
+* **Dashboard: Das *) zur Quellenangabe der Börsenpreise steht jetzt hinter „Strompreis“ in der Legende statt in der Chart-Überschrift.**
+
 ## 0.0.45.425
 
 * **Batterie netzladen: Die Ladeleistung wird nur noch durch „Max. Lade/Entladeleistung (kW)“ aus der Konfiguration begrenzt.** Bisher galt zusätzlich der aktuelle Wert des Ladelimits in Home Assistant, den shyft-power selbst setzt – dadurch konnten viel zu kleine Werte wie 0,1 kW entstehen. Greift eine Begrenzung, passt auch der angezeigte Ziel-Ladestand dazu.
