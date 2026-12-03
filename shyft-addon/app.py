@@ -1821,6 +1821,7 @@ def sync_site_data(optimizer_period_override=None, _wait_attempt=1):
         external_status = json.loads(result).get("external_status")
     except (TypeError, ValueError):
         external_status = None
+    _record_optimizer_send_diag(submitted_at, optimizer_period, _wait_attempt, result)
     if external_status == 400:
         # Bubble lehnt diese Add-on-Version ab (zu alt): es laeuft keine Optimierung - nicht auf ein Ergebnis warten, sondern dem
         # Nutzer die Meldung zeigen (Problem-Karte im Dashboard).
@@ -5087,10 +5088,10 @@ def log_error_to_shyft(context, error_type, error_message, service_called=None, 
     response the user is waiting on. Im Demo-Modus nie (kein Bubble-Aufruf ohne echten Account).
     """
     if is_demo_mode():
-        return
+        return False
     user_id = extract_shyft_user_id(shyft_adapter.bubble_token)
     if not user_id:
-        return
+        return False
     meta = f"addon_version={VERSION}; context={context}; service_called={service_called or ''}; timestamp={datetime.now(timezone.utc).isoformat()}"
     payload = {
         "user": user_id,
@@ -5101,9 +5102,16 @@ def log_error_to_shyft(context, error_type, error_message, service_called=None, 
     if data_sent is not None:
         payload["data_sent"] = data_sent
     try:
-        shyft_adapter.send_error_log(payload)
+        response = shyft_adapter.send_error_log(payload)
     except Exception as e:
         print("[Shyft] Fehlerreport an shyft-power fehlgeschlagen:", repr(e))
+        return False
+    # Rueckgabe: kam der Bericht bei shyft-power an? (_call_workflow wirft bei HTTP-Fehlern nicht, sondern liefert external_status)
+    try:
+        status = json.loads(response).get("external_status")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return status is not None and status < 300
 
 
 # ============================================================================
@@ -14553,6 +14561,7 @@ def _check_optimizer_result(submitted_at, optimizer_period, attempt, is_last, si
         result = shyft_adapter.get_input_output_csv(user_id, since=submitted_at)
     except Exception as e:
         print("[Shyft] Nachfrage nach Optimierungsergebnis fehlgeschlagen:", repr(e))
+        _record_optimizer_poll_diag(f"Fehler: {type(e).__name__}: {e}")
         if is_last:
             _handle_optimizer_wait_exhausted(submitted_at, optimizer_period, attempt)
         return
@@ -14560,6 +14569,11 @@ def _check_optimizer_result(submitted_at, optimizer_period, attempt, is_last, si
     response_data = (result or {}).get("response") or {}
     optimizer_run = response_data.get("optimizer_run") or {}
     if not optimizer_run:
+        # get_input_output_csv wirft nicht, sondern liefert bei Fehlern {"status": "error", "message": ...} - das ist hier sonst nicht von "noch nichts da" zu unterscheiden
+        if (result or {}).get("status") == "error":
+            _record_optimizer_poll_diag(f"Fehler: {(result or {}).get('message')}")
+        else:
+            _record_optimizer_poll_diag("Antwort ohne Optimierungslauf")
         if is_last:
             _handle_optimizer_wait_exhausted(submitted_at, optimizer_period, attempt)
         return  # noch nicht fertig - naechste geplante Nachfrage abwarten
@@ -14584,6 +14598,8 @@ def _check_optimizer_result(submitted_at, optimizer_period, attempt, is_last, si
         _handle_optimizer_timeout(submitted_at, optimizer_period, attempt)
         return
 
+    # Ein verwertbares Ergebnis ist da: ein frueher gemeldetes "Optimierung liefert kein Ergebnis" ist damit erledigt.
+    problem_registry.clear(OPTIMIZER_PROBLEM_ID)
     if not input_csv or creation_date_ms is None:
         return
     _write_dashboard_cache(input_csv, output_csv, creation_date_ms, optimizer_run.get("_id"))
@@ -14604,11 +14620,97 @@ def _optimizer_run_indicates_timeout(optimizer_run):
     return OPTIMIZER_TIMEOUT_DETAIL_MARKER in str(infos)
 
 
+# ----------------------------------------------------------------------------
+# Diagnose, wenn kein Optimierungsergebnis kommt: Der Fehlerbericht an shyft-power (error_message) bekommt eine kurze, feste
+# Zusammenfassung angehaengt - HTTP-Status/Antwortauszug des Sendens (update_site_addon), Ergebnis der letzten Nachfrage und der
+# Zeitpunkt der letzten erfolgreichen Optimierung. Bewusst KEIN Add-on-Log und keine Konfiguration: keine Geraete, Entity-IDs,
+# Sensorwerte oder Preise, Zugangsdaten werden geschwaerzt. Alles nur im Speicher (nach einem Neustart beginnt sie leer).
+# Dem Nutzer zeigt das Add-on dazu eine Problem-Karte (siehe OPTIMIZER_PROBLEM_MESSAGE) mit Verweis auf die Support-Funktion.
+# ----------------------------------------------------------------------------
+OPTIMIZER_PROBLEM_ID = "optimizer_no_result"
+OPTIMIZER_PROBLEM_MESSAGE = "Die Optimierung hat kein Ergebnis geliefert, der Einsatzplan wird deshalb nicht aktualisiert."
+OPTIMIZER_PROBLEM_REPORT_SENT = " Ein Fehlerbericht wurde automatisch an shyft-power gesendet."
+OPTIMIZER_PROBLEM_SUPPORT_HINT = " Besteht das Problem weiter, öffne den Hilfe-Assistenten (Symbol unten rechts) und sende uns über „Log senden“ dein Log."
+OPTIMIZER_DIAG_TEXT_CHARS = 200
+OPTIMIZER_DIAG_MAX_SENDS = 3
+_optimizer_diag = {"sends": [], "poll": None}
+
+
+def _optimizer_diag_clean(text, limit=OPTIMIZER_DIAG_TEXT_CHARS):
+    "Einzeilig, gekappt, Zugangsdaten geschwaerzt."
+    secrets = [shyft_adapter.bubble_token, globals().get("SHYFT_ACCESS_KEY")]
+    return assistant.redact_secrets(" ".join(str(text if text is not None else "").split()), secrets)[:limit]
+
+
+def _record_optimizer_send_diag(submitted_at, optimizer_period, attempt, result):
+    "Haelt Status/Antwortauszug des letzten update_site_addon-Sendens fest (result = Rueckgabe von send_site_data). Wirft nie."
+    try:
+        try:
+            data = json.loads(result)
+        except (TypeError, ValueError):
+            data = {}
+        entry = {"at": submitted_at.strftime("%Y-%m-%d %H:%M:%S UTC"), "attempt": attempt, "period": optimizer_period}
+        if data.get("external_status") is not None:
+            entry["http"] = data["external_status"]
+            entry["body"] = _optimizer_diag_clean(data.get("external_body"))
+        else:
+            entry["error"] = _optimizer_diag_clean(data.get("message") or "keine lesbare Antwort")
+        sends = _optimizer_diag["sends"]
+        sends.append(entry)
+        del sends[:-OPTIMIZER_DIAG_MAX_SENDS]
+    except Exception as e:
+        print("[Shyft] Optimizer-Diagnose (Senden) konnte nicht festgehalten werden:", repr(e))
+
+
+def _record_optimizer_poll_diag(outcome):
+    try:
+        _optimizer_diag["poll"] = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"), "outcome": _optimizer_diag_clean(outcome)}
+    except Exception as e:
+        print("[Shyft] Optimizer-Diagnose (Nachfrage) konnte nicht festgehalten werden:", repr(e))
+
+
+def _optimizer_last_success_text():
+    try:
+        with open(DASHBOARD_CACHE_PATH, "r") as f:
+            creation_ms = json.load(f).get("creation_date")
+        return datetime.fromtimestamp(creation_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except Exception:
+        return "unbekannt"
+
+
+def _optimizer_diagnostics_text():
+    "Die kurze Diagnose fuer den Fehlerbericht (siehe Block-Kommentar oben)."
+    parts = []
+    for entry in _optimizer_diag["sends"]:
+        label = f"Senden Versuch {entry['attempt']} ({entry['at']}, optimizer_period={entry['period']})"
+        if "http" in entry:
+            parts.append(f"{label}: HTTP {entry['http']}" + (f", Antwort: {entry['body']}" if entry.get("body") else ""))
+        else:
+            parts.append(f"{label}: Fehler: {entry['error']}")
+    if not parts:
+        parts.append("Senden: seit dem Start nicht erfasst")
+    poll = _optimizer_diag["poll"]
+    parts.append(f"Letzte Nachfrage ({poll['at']}): {poll['outcome']}" if poll else "Letzte Nachfrage: nicht erfasst")
+    parts.append(f"Letzte erfolgreiche Optimierung: {_optimizer_last_success_text()}")
+    return "Diagnose: " + " | ".join(parts)
+
+
+def _report_optimizer_failure(error_type, message):
+    "Fehlerbericht (mit Diagnose) an shyft-power und Problem-Karte fuer den Nutzer. Wirft nie."
+    try:
+        sent = log_error_to_shyft("optimizer_wait", error_type, f"{message}\n{_optimizer_diagnostics_text()}")
+    except Exception as e:
+        print("[Shyft] Optimizer-Fehlerbericht konnte nicht gebaut werden:", repr(e))
+        sent = False
+    problem_registry.register(
+        OPTIMIZER_PROBLEM_ID,
+        OPTIMIZER_PROBLEM_MESSAGE + (OPTIMIZER_PROBLEM_REPORT_SENT if sent else "") + OPTIMIZER_PROBLEM_SUPPORT_HINT)
+
+
 def _handle_optimizer_timeout(submitted_at, optimizer_period, attempt):
     "Optimizer-Timeout (output_csv leer) - triggert mit reduzierter Periode neu, bis zu MAX_OPTIMIZER_TIMEOUT_RETRIES mal, danach Fehlermeldung statt endlos weiterzuversuchen."
     if attempt > MAX_OPTIMIZER_TIMEOUT_RETRIES:
-        log_error_to_shyft(
-            "optimizer_wait",
+        _report_optimizer_failure(
             "optimizer_timeout_exhausted",
             f"Optimizer lief auch nach {attempt} Versuchen (zuletzt mit optimizer_period={optimizer_period}) in den eigenen Timeout, output_csv blieb leer.",
         )
@@ -14621,8 +14723,7 @@ def _handle_optimizer_timeout(submitted_at, optimizer_period, attempt):
 def _handle_optimizer_wait_exhausted(submitted_at, optimizer_period, attempt):
     "Nach der letzten geplanten Nachfrage (siehe OPTIMIZER_WAIT_POLL_DELAYS_MINUTES) kam kein Ergebnis - Fehler an shyft-power melden."
     _clear_pending_optimizer_wait()
-    log_error_to_shyft(
-        "optimizer_wait",
+    _report_optimizer_failure(
         "optimizer_no_result",
         f"Nach {OPTIMIZER_WAIT_POLL_DELAYS_MINUTES[-1]} Minuten kein Optimierungsergebnis erhalten (Versuch {attempt}, optimizer_period={optimizer_period}).",
     )
