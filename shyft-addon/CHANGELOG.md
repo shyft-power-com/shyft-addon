@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.425
+
+* **Batterie netzladen: Die Ladeleistung wird nur noch durch „Max. Lade/Entladeleistung (kW)“ aus der Konfiguration begrenzt.** Bisher galt zusätzlich der aktuelle Wert des Ladelimits in Home Assistant, den shyft-power selbst setzt – dadurch konnten viel zu kleine Werte wie 0,1 kW entstehen. Greift eine Begrenzung, passt auch der angezeigte Ziel-Ladestand dazu.
+
 ## 0.0.45.424
 
 * **Auto laden: Das Aktions-Log ist kürzer.** Bei der Viertelstunden-Steuerung steht nur noch die Zeile „Viertelstunden-Plan (preisoptimiert): …“ im Log; die Einzelmeldungen zu Pausieren, Fortsetzen und Ladekontrolle entfallen (Fehler werden weiterhin protokolliert).

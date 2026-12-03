@@ -11868,9 +11868,9 @@ def compute_battery_grid_charge_actions(config, output_rows, input_rows, start, 
     Keine Aktion, wenn fuer dieselbe Stunde schon "Batterie-Entladen verschieben" reserviert ist
     (siehe _discharge_shift_reserved_for_hour) - das hat Vorrang. In Stunden mit vorhergesagtem
     Sonnenschein greift zusaetzlich die 95%-Deckelung (siehe BATTERY_SUNSHINE_SOC_CAP_PCT).
-    Unabhaengig davon wird der Zielwert immer sicherheitshalber gedeckelt: sowohl auf den statisch
-    konfigurierten "Max. Lade/Entladeleistung"-Wert (batteryMaxChargeKw) als auch, falls zugeordnet, auf den
-    praeziseren Live-Sensor "battery_charge_limit_current" - der niedrigere Wert gewinnt."""
+    Unabhaengig davon wird der Zielwert immer auf den in der Konfiguration eingetragenen Wert "Max. Lade/Entladeleistung"
+    (batteryMaxChargeKw) gedeckelt. Bewusst KEIN Wert aus Home Assistant: "battery_charge_limit_current" beschreibt Shyft
+    selbst, als Deckel gelesen druckte der zuletzt geschriebene Wert alle folgenden Zielwerte (Nutzer-Vorgabe)."""
     result = {}
     if not _is_battery_configured(config):
         return result
@@ -11905,22 +11905,19 @@ def compute_battery_grid_charge_actions(config, output_rows, input_rows, start, 
                 sunshine_cap_kw = max(0.0, max_kwh_this_hour)
                 energy = min(energy, sunshine_cap_kw)
 
-        # Sicherheitshalber immer zusaetzlich gedeckelt - sowohl auf den statisch konfigurierten
-        # Wert (batteryMaxChargeKw, siehe compute_battery_grid_charge_actions-Docstring: der
-        # Optimierer nimmt intern pauschal 50% der Kapazitaet als Leistungsgrenze an, was von der
-        # echten Geraetegrenze abweichen kann) als auch auf den LIVE-Sensor (falls zugeordnet, praeziser
-        # als der statische Wert, da die tatsaechlich erlaubte Ladeleistung z.B. temperatur-/BMS-
-        # abhaengig schwanken kann) - der jeweils niedrigere Wert gewinnt.
+        # Zusaetzlich immer auf die konfigurierte "Max. Lade/Entladeleistung" gedeckelt (der Optimierer nimmt intern pauschal
+        # 50% der Kapazitaet als Leistungsgrenze an, was von der echten Geraetegrenze abweichen kann).
         static_max_charge_kw = config.get("batteryMaxChargeKw")
         if static_max_charge_kw:
             energy = min(energy, max(0.0, static_max_charge_kw))
-        live_max_charge_kw = _read_mapped_numeric(config, "battery_charge_limit_current")
-        if live_max_charge_kw is not None:
-            energy = min(energy, max(0.0, live_max_charge_kw))
 
         next_row = output_rows[i + 1] if i + 1 < len(output_rows) else None
         soc_next = _safe_float(next_row.get("SOC_B")) if next_row is not None else soc_now
         target_value = round(energy, 1)
+        # Greift ein Deckel, ist der geplante Ziel-Ladestand nicht erreichbar - den angezeigten Wert passend herunterrechnen.
+        soc_shown = soc_next
+        if energy < energy_before_caps and battery_capacity_kwh:
+            soc_shown = min(soc_next, soc_now + energy / battery_capacity_kwh * 100)
 
         # Diagnose-Log (nur laufende und naechste Stunde, sonst zu viele Zeilen je Lauf): woraus sich der Zielwert zusammensetzt - Netzanteil
         # (GR_B), PV-Anteil (PV_B), welche Deckel greifen - und was der Plan fuer die Stunde insgesamt an Ladestand-Aenderung vorsieht (die
@@ -11931,7 +11928,7 @@ def compute_battery_grid_charge_actions(config, output_rows, input_rows, start, 
             sunshine_text = f"{sunshine_cap_kw:.2f}" if sunshine_cap_kw is not None else "kein Deckel"
             print(f"[Shyft] Netzladen-Zielwert {hour_start.isoformat()} (Stunde {i}): GR_B={gr_b:.2f} kW, PV_B={pv_b:.2f} kW, "
                   f"GR_B+{BATTERY_GRID_CHARGE_PV_WEIGHT}*PV_B={energy_before_caps:.2f} kW, Sonnen-Deckel 95 %={sunshine_text}, "
-                  f"Max-Ladeleistung={static_max_charge_kw!r}, Live-Limit={live_max_charge_kw!r} -> Ziel {target_value:.1f} kW; "
+                  f"Max-Ladeleistung={static_max_charge_kw!r} -> Ziel {target_value:.1f} kW; "
                   f"SOC_B {soc_now:.1f} -> {soc_next:.1f} % (geplante Ladung insgesamt {planned_text} kWh), "
                   f"PV_sum_44={pv_sum_forecast:.2f}, Optimierungslauf {optimizer_run_id!r}")
 
@@ -11942,7 +11939,7 @@ def compute_battery_grid_charge_actions(config, output_rows, input_rows, start, 
             "Energy (electr)": energy,
             "Start Value": soc_now,
             "Status": "aktiv" if is_current_hour else "geplant",
-            "Subtitle": f"Laden mit {target_value:.1f} kW, von {round(soc_now)} % auf {round(soc_next)} %",
+            "Subtitle": f"Laden mit {target_value:.1f} kW, von {round(soc_now)} % auf {round(soc_shown)} %",
             "Target Value": target_value,
             "Date Start": int(datetime.now(timezone.utc).timestamp() * 1000) if is_current_hour else int(hour_start.timestamp() * 1000),
             "Date End": int((hour_start + timedelta(hours=1)).timestamp() * 1000),
