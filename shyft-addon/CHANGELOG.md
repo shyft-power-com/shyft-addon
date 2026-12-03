@@ -1,5 +1,104 @@
 # Changelog
 
+## 0.0.45.427
+
+* **Heizung Soll-Temperatur: Aufteilung bei Preissprüngen innerhalb der Stunde liefert jetzt keine Zacken mehr.** Springt der Preis um :15 oder :30, gilt davor der Sollwert, mit dem die Vorstunde geendet hat, danach der Sollwert der Stunde selbst. Springt er um :45, gilt davor der Sollwert der Stunde, danach der der Folgestunde. Bisher nahmen zwei benachbarte Stunden mit Sprung jeweils die Werte der Nachbarstunde (z. B. 22 → 20 → 21 → 19 °C statt 22 → 21 → 20 → 19 °C). Jetzt folgt der Verlauf der Reihenfolge der Optimierer-Werte.
+
+## 0.0.45.426
+
+* **Dashboard: Das *) zur Quellenangabe der Börsenpreise steht jetzt hinter „Strompreis“ in der Legende statt in der Chart-Überschrift.**
+
+## 0.0.45.425
+
+* **Batterie netzladen: Die Ladeleistung wird nur noch durch „Max. Lade/Entladeleistung (kW)“ aus der Konfiguration begrenzt.** Bisher galt zusätzlich der aktuelle Wert des Ladelimits in Home Assistant, den shyft-power selbst setzt – dadurch konnten viel zu kleine Werte wie 0,1 kW entstehen. Greift eine Begrenzung, passt auch der angezeigte Ziel-Ladestand dazu.
+
+## 0.0.45.424
+
+* **Auto laden: Das Aktions-Log ist kürzer.** Bei der Viertelstunden-Steuerung steht nur noch die Zeile „Viertelstunden-Plan (preisoptimiert): …“ im Log; die Einzelmeldungen zu Pausieren, Fortsetzen und Ladekontrolle entfallen (Fehler werden weiterhin protokolliert).
+
+## 0.0.45.423
+
+* **Verlauf: Der Geräte-Filter heißt jetzt „Auto“ statt „Wallbox“.**
+
+## 0.0.45.422
+
+* **Viertelstunden-Steuerung ist immer aktiv.** Die Option zum Ab- und Anschalten (`quarterHourControl`) ist komplett entfernt; Auto laden, Warmwasser und Heizung steuern immer viertelstündlich.
+
+## 0.0.45.421
+
+* **Geräte­steuerung: Die „¼ h“-Häkchen sind wieder entfernt.**
+
+## 0.0.45.420
+
+* **Börsenpreise jetzt in Viertelstunden (Quelle: Energy-Charts statt Awattar).** Der Börsen-Strompreis kommt von Energy-Charts (Fraunhofer ISE, Daten der Bundesnetzagentur | SMARD.de, CC BY 4.0) in 15-Minuten-Auflösung. Der Stundenpreis für den Optimierer ist der Durchschnitt der vier Viertelstundenpreise (identisch zum bisherigen Awattar-Stundenpreis); Optimierer-Eingabe, Brutto-/Netto-Rechnung, Aufschläge und Bubbles Preisprognose jenseits des veröffentlichten Fensters bleiben unverändert. Die Quelle steht klein unten auf dem Dashboard.
+* **Dashboard: Der Strompreis-Chart zeigt die 15-Minuten-Preise.** Alle übrigen Charts (Optimierer-Linien, PV, Temperatur …) bleiben stündlich. Auch die Prüfzeilen beim dynamischen Tarif zeigen die laufende Viertelstunde.
+* **Zeitfenster (Hoch-/Niedertarif, Modul 3) sind auf 15 Minuten genau eingebbar** (z. B. 17:30–19:15 Uhr). Bestehende Eingaben bleiben unverändert gültig. Der Einspeisepreis bei Direktvermarktung rechnet ebenfalls mit Viertelstundenpreisen.
+* **Ist-Kosten viertelstundengenau.** Das Energie-Archiv rechnet Netzbezug und Einspeisung je Viertelstunde mit dem jeweiligen Viertelstundenpreis (dynamische Tarife werden so abgerechnet); die Einsatzplan-Kachel „Kosten“ nutzt diese Werte für vergangene Stunden.
+* **Auto laden: günstigste Viertelstunden zuerst.** Der Optimierer plant weiter stündlich; die Energie jeder Stunde wird innerhalb der Stunde auf die günstigsten Viertelstunden gelegt, nur der Rest geht in teurere. Pausierte Energie wird auf die übrigen Viertelstunden umgelegt, höchstens zwei Wechsel (laden/pausieren) je Stunde, die Phasenzahl bleibt innerhalb der Stunde gleich. Der Plan und jede Umstellung stehen im Log der Aktion, der Gewinn steckt in der Ersparnis.
+* **Warmwasser: Start um 15/30 Minuten verschieben.** Fällt der Preis in den ersten 15/30 Minuten stärker, als er in der Stunde danach steigt, startet der Vorgang (bei mehreren Stunden hintereinander der ganze Vorgang) später; sonst wie bisher zur vollen Stunde. Nicht bei überwiegend PV-betriebenen Stunden.
+* **Heizung: Preissprung innerhalb der Stunde.** Springt der Preis innerhalb einer Stunde um mehr als 4 Cent, richtet sich der Abschnitt vor dem Sprung nach dem Sollwert der Vorstunde, der Abschnitt danach nach dem der Folgestunde. Sonst keine Änderung.
+* **Neuer Schalter „¼ h“** an den Karten „Auto laden“, „Warmwasser“ und „Heizung“ auf der Gerätesteuerung-Seite: die Viertelstunden-Steuerung lässt sich je Aktionstyp ausschalten (Standard: an).
+* **Der Aktions-Abgleich (Starten/Beenden/Verlängern) läuft jetzt alle 15 Minuten** statt nur zur vollen Stunde, damit verschobene und geteilte Aktionen zur Viertelstunde beginnen und enden.
+* **Auto laden: Der Ladevorgang stoppt zur vollen Stunde nicht mehr, solange die Phasenzahl gleich bleibt.** Unterscheiden sich zwei aufeinanderfolgende Stunden nur in der Ladeleistung (beide 1-phasig oder beide 3-phasig), wird die laufende Aktion verlängert und nur die Stromstärke an der Wallbox angepasst – kein Beenden und kein Neustart mehr. Die Leistungsänderung steht im Log der Aktion. Nur bei einem Wechsel zwischen 1 und 3 Phasen wird weiterhin gestoppt und neu gestartet, weil die Wallbox die Phasenzahl nur im Stillstand umstellen kann.
+* **Einsatzplan: neue Kachel „Kosten“ (als erste, vor „Stromverbrauch“).** Sie zeigt Netzbezug mal Strompreis minus Einspeiseerlös, für heute und morgen. Vergangene Stunden zählen mit den gemessenen Werten, ab der laufenden Stunde gilt der Plan des Optimierers. Ist der Wert negativ (Einspeiseerlös höher als der Bezug), heißt die Kachel „Kosten/Ertrag“.
+
+## 0.0.45.419
+
+* **Fix: Link "Jetzt aktualisieren" im Update-Hinweis führte weiterhin auf eine 404-Seite.** Seit Home Assistant 2026.2 heißen Add-ons „Apps“, und die alten `/hassio/addon/...`-Seiten gibt es nicht mehr. Der Link zeigt jetzt auf die Detailseite der App unter `/config/app/<slug>/info`.
+
+## 0.0.45.418
+
+* **Fossil-Kachel: Info-Text** – die Summenzeile „Strom“ (Wärmepumpe + Auto) heißt jetzt „Zusammen“, damit sie nicht mit dem Haushaltsstromverbrauch verwechselt wird.
+
+## 0.0.45.417
+
+* Änderung aus 0.0.45.416 (Ausreißerfilter für die simulierte Innentemperatur im Raumtemperatur-Chart) zurückgenommen, damit die Ursache des T_i-Ausreißers sichtbar bleibt und gefunden werden kann.
+
+## 0.0.45.415
+
+* **Fossil-Kachel: Info-Text gekürzt** (Einleitung, „simuliert“ statt COP-Hinweis, kürzere Schlusszeile).
+
+## 0.0.45.414
+
+* **Außentemperatur-Chart zeigt negative Werte:** Die y-Achse reicht jetzt ins Negative, sobald die Reihe Werte unter 0 enthält (vorher wurde bei 0 abgeschnitten). Eine gestrichelte Null-Linie markiert dann den Nullpunkt. Gilt für alle Prognose-/Ist-Charts.
+
+## 0.0.45.413
+
+* **TEST: Add-on-Name und Seitenleisten-Titel wieder „shyft-power (TEST)“.** Beim Release 0.0.45.404 (Name/panel_title für `main` zurückgesetzt) ging die Test-Kennzeichnung auch auf `test` verloren. Beim nächsten Release nach `main` muss der Name wieder auf „shyft-power“ (ohne `panel_title`) zurückgesetzt werden.
+
+## 0.0.45.412
+
+* **Fix: Das „?“-Popup bei „Ersparnis ggü. fossil“ schließt sich nicht mehr von selbst.** Der 30-Sekunden-Refresh baut die Kachel neu auf und hat das Popup dabei geschlossen; der geöffnete Zustand bleibt jetzt erhalten, bis man daneben tippt oder erneut auf die Kachel.
+
+## 0.0.45.411
+
+* **Heizstab: Kachel klappt auf, wenn man „Heizstab steuern“ einschaltet und der Heizstab noch nicht vollständig eingerichtet ist** (kein Gerät gewählt oder Pflichtfelder fehlen).
+
+## 0.0.45.410
+
+* **Lade-Kreis beim Zurückholen der App aus dem Hintergrund zuverlässiger.** Die Rückkehr wird jetzt zusätzlich über Fokus-, Resume- und Timer-Verzögerungs-Erkennung bemerkt (manche Handy-WebViews melden keine Sichtbarkeitsänderung), und der Kreis bleibt mindestens kurz sichtbar, auch wenn die Daten sehr schnell da sind.
+
+## 0.0.45.409
+
+* **Fossil-Vergleich sitzt jetzt als Kachel „Ersparnis ggü. fossil“ (Heute | Morgen) im Einsatzplan, direkt hinter „Stromertrag“** – statt als eigener Abschnitt. Ein „?“ öffnet per Mouseover (am Handy per Tippen) die Herleitung der Werte. Die Quellenangaben stehen nicht mehr in der App.
+
+## 0.0.45.408
+
+* **Fossil-Kachel: COP jetzt direkt aus dem Optimierer.** Heizen nutzt die Spalte „COP“ des Optimierer-Ergebnisses je Stunde, Warmwasser denselben Ansatz wie das Julia-Modell (aus der mittleren Speichertemperatur und der Außentemperatur; Heizstab: COP 1) – statt einer festen Annahme.
+
+## 0.0.45.407
+
+* **Neue Dashboard-Kachel „Ersparnis vs. fossiler Haushalt“ (unter dem Einsatzplan) und neue Spalte „Ersparnis fossil ggü. Ist“ im Analyse-Tab.** Verglichen wird über den ganzen Optimierungszeitraum ab heute 0 Uhr: Was hätten Gas (statt Wärmepumpe) und Benzin E10 (statt E-Auto) gekostet – gegenüber dem Strom, den Wärmepumpe und Auto verbrauchen? Die Verbräuche stammen aus dem Optimierer-Ergebnis (nicht aus Home Assistant); für die schon vergangenen Stunden von heute wird deren Anteil am Gesamtverbrauch als Quote auf den gemessenen Verbrauch angewendet. Gas rechnet mit 92 % Kesselwirkungsgrad aus der von der Wärmepumpe gelieferten Wärme (COP je Stunde aus dem Optimierer), der Benzinverbrauch wird aus dem in der Konfiguration eingetragenen Auto-Verbrauch (kWh/100 km) abgeleitet. Gas- (Destatis) und E10-Preis (Tankerkönig, Berlin-Mitte, CC BY 4.0) holt das Add-on höchstens einmal pro Woche aus shyft-power. Ohne shyft_access_key (Demomodus) zeigt die Kachel einen Beispielwert. Alles sind Näherungen – die Annahmen stehen als Fußnote in der Kachel.
+
+## 0.0.45.406
+
+* **Neu: Klare Meldung bei ungültigem shyft_access_key.** Lehnt shyft-power die Optimierungsanfrage mit „401 Invalid or expired token“ ab, stand im Dashboard nur „Noch keine Dashboard-Daten von shyft-power vorhanden – die nächste stündliche Aktualisierung steht noch aus.“, und es kam nie eine Optimierung. Jetzt erscheint „Probleme mit deinem shyft_access_key. Bitte wende dich an den shyft-Service: info@shyft-power.com.“ im Dashboard und in der Problemkarte. Der Log-Versand wird hier bewusst nicht angeboten, da er denselben abgelehnten Schlüssel nutzt und ebenfalls scheitern würde. Die Meldung verschwindet, sobald shyft-power die Anfrage wieder annimmt.
+* **Hilfe-Chat: „Log senden“ wird im Demomodus nicht mehr angeboten.** Ohne echtes shyft-power-Konto (kein shyft_access_key) kann der Log-Versand nicht funktionieren. Die Zeile „Du kannst uns bei einem Problem deine Log-Dateien senden“ und das Support-Angebot der KI erscheinen daher erst mit echtem Konto; im Demomodus bleibt der Hinweis auf die E-Mail an info@shyft-power.com.
+
+## 0.0.45.405
+
+* **Fix: Vor der ersten Optimierung erschien die Meldung „‚Sonstiger Verbraucher‘ weicht ab: Shyft erwartet ‚off‘, gemessen wird ‚on‘“ (und entsprechende für die Batterie).** Der Soll-Ist-Abgleich nahm im Ruhezustand ohne laufende Aktion automatisch „aus“ als Soll an – auch wenn shyft noch nie optimiert und das Gerät nie gesteuert hatte (z. B. weil es von Hand an ist). Jetzt gibt es diese Ruhezustands-Erwartung erst, wenn mindestens eine Optimierung von shyft-power empfangen wurde. Der Abgleich während laufender Aktionen ändert sich nicht.
+
 ## 0.0.45.404
 
 * **Fix: Eingaben (z. B. Batterie-Kapazität und Mindest-Ladestand) gingen beim Speichern verloren, das Feld blieb rot.** Beim Öffnen und Anklicken von Feldern löst die Konfigurationsseite mehrere Speicherungen kurz hintereinander aus. Sie benutzten dieselbe Zwischendatei – eine Speicherung scheiterte dann mit „No such file or directory: config.json.tmp“ (HTTP-Fehler 500), ihr Wert wurde nicht abgelegt, und die Seite fiel auf den Standardwert zurück. Jetzt hat jede Speicherung ihre eigene Zwischendatei, und gleichzeitige Speicherungen laufen nacheinander ab, sodass keine ältere eine neuere überschreibt.

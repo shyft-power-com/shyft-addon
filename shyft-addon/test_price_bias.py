@@ -6,7 +6,7 @@ import pytest
 import app
 
 UTC = timezone.utc
-VAT = app.AWATTAR_VAT_FACTOR
+VAT = app.SPOT_VAT_FACTOR
 
 
 def _api_body(first_local_iso, market_prices, forecast_prices):

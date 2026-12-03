@@ -114,6 +114,13 @@ def _ensure_schema(conn):
         )
     """)
     conn.execute("""
+        CREATE TABLE IF NOT EXISTS fossil_savings_daily (
+            date TEXT PRIMARY KEY,
+            savings_eur REAL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS household_savings_daily (
             date TEXT PRIMARY KEY,
             costsbase_eur REAL,
@@ -204,7 +211,7 @@ def record_plan_contribution(hour_start_utc, planned_usage_kwh, planned_cost_eur
         conn.commit()
 
 
-def finalize_hour(hour_start_utc, hour_end_at, actual_import_kwh, actual_export_kwh, actual_usage_kwh=None):
+def finalize_hour(hour_start_utc, hour_end_at, actual_import_kwh, actual_export_kwh, actual_usage_kwh=None, price_buy=None, price_sell=None):
     """Schliesst eine abgelaufene Stunde ab: gewichtet den zuletzt offenen Planungs-Abschnitt bis
     hour_end_at nach, bildet geplant/Basisfall als zeitgewichteten Mittelwert ueber ALLE Laeufe
     dieser Stunde, verrechnet actual_import_kwh/actual_export_kwh mit dem zuletzt bekannten
@@ -212,6 +219,9 @@ def finalize_hour(hour_start_utc, hour_end_at, actual_import_kwh, actual_export_
     Ist-VERBRAUCH des Haushalts (Sensor "Haushalt: Aktuelle Leistung", siehe app._household_usage_kwh) -
     vergleichbar mit geplant/Basisfall; die KOSTEN dagegen entstehen aus dem Netzbezug/der Einspeisung.
     None = nicht ermittelbar (Zeile wird spaeter nachberechnet, siehe hours_needing_usage_backfill).
+
+    price_buy/price_sell (optional): Einkaufs-/Einspeisepreis der Stunde fuer die Ist-Kosten - der mit dem Strom je Viertelstunde GEWICHTETE Durchschnitt (dynamische
+    Tarife werden viertelstuendlich abgerechnet, siehe app._effective_hour_prices). Ohne Angabe gilt wie bisher der zuletzt bekannte Preis des Plan-Eintrags.
 
     Gibt False zurueck (und schreibt nichts), wenn fuer diese Stunde nie ein Optimierungslauf
     aufgezeichnet wurde (z.B. Demo-Modus, oder das Feature war zu Stundenbeginn noch nicht aktiv) -
@@ -229,8 +239,10 @@ def finalize_hour(hour_start_utc, hour_end_at, actual_import_kwh, actual_export_
             planned_usage, planned_cost = row["planned_usage_kwh"], row["planned_cost_eur"]
             base_usage, base_cost = row["base_usage_kwh"], row["base_cost_eur"]
 
-        price_buy = row["price_buy_eur_per_kwh"] or 0.0
-        price_sell = row["price_sell_eur_per_kwh"] or 0.0
+        if price_buy is None:
+            price_buy = row["price_buy_eur_per_kwh"] or 0.0
+        if price_sell is None:
+            price_sell = row["price_sell_eur_per_kwh"] or 0.0
         actual_import_kwh = actual_import_kwh or 0.0
         actual_export_kwh = actual_export_kwh or 0.0
         actual_cost = actual_import_kwh * price_buy - actual_export_kwh * price_sell
@@ -424,6 +436,36 @@ def record_household_savings_snapshot(date_str, costsbase, costsopt, savings):
                 savings_eur=excluded.savings_eur, updated_at=excluded.updated_at
         """, (date_str, costsbase, costsopt, savings, datetime.now(timezone.utc).isoformat()))
         conn.commit()
+
+
+def record_fossil_savings_snapshot(date_str, savings_eur):
+    "Schreibt/aktualisiert den tagesaktuellen Wert 'Ersparnis fossiler Haushalt ggue. Ist' (siehe app._compute_einsatzplan_summary) unter dem lokalen Kalendertag - bei jeder Dashboard-Berechnung neu, der letzte Wert vor Mitternacht bleibt stehen (wie record_household_savings_snapshot)."
+    with _lock, _connect() as conn:
+        _ensure_schema(conn)
+        conn.execute("""
+            INSERT INTO fossil_savings_daily (date, savings_eur, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(date) DO UPDATE SET savings_eur=excluded.savings_eur, updated_at=excluded.updated_at
+        """, (date_str, savings_eur, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+
+
+def query_fossil_savings_summary(granularity, start_iso=None, end_iso=None):
+    "{period: Summe savings_eur} aus fossil_savings_daily, gruppiert wie query_summary (Tageswerte; 'hourly' hat keine Werte). start_iso/end_iso wie hour_key - verglichen werden nur die ersten 10 Zeichen (Datum)."
+    if granularity == "hourly":
+        return {}
+    group_expr = _GROUP_EXPR_BY_GRANULARITY.get(granularity, _GROUP_EXPR_BY_GRANULARITY["daily"]).replace("hour_start_utc", "date")
+    where, params = [], []
+    if start_iso:
+        where.append("date >= ?")
+        params.append(start_iso[:10])
+    if end_iso:
+        where.append("date < ?")
+        params.append(end_iso[:10])
+    where_clause = ("WHERE " + " AND ".join(where)) if where else ""
+    with _lock, _connect() as conn:
+        _ensure_schema(conn)
+        rows = conn.execute(f"SELECT {group_expr} AS period, SUM(savings_eur) AS s FROM fossil_savings_daily {where_clause} GROUP BY period", params).fetchall()
+        return {r["period"]: r["s"] for r in rows}
 
 
 def query_household_savings_for_day(date_str):
