@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.428
+
+* **Kein Optimierungsergebnis: Fehlerbericht mit kurzer Diagnose und Hinweis für den Nutzer.** Kommt nach dem Senden an shyft-power kein Ergebnis (nach 10 Minuten Nachfragen bzw. nach den Timeout-Wiederholungen), hängt das Add-on dem automatischen Fehlerbericht jetzt eine kurze Diagnose an: HTTP-Status und Antwortauszug des Sendens (`update_site_addon`, höchstens die letzten drei Versuche), Ergebnis der letzten Nachfrage und den Zeitpunkt der letzten erfolgreichen Optimierung. Kein Add-on-Log, keine Geräte, Entity-IDs, Sensorwerte oder Preise; Zugangsdaten werden geschwärzt, jeder Textteil ist gekürzt. Bisher blieb ein stiller Fehler (z. B. HTTP 500 oder Zeitüberschreitung beim Senden) für shyft-power unsichtbar. Der Nutzer sieht dazu oben die Problem-Karte „Die Optimierung hat kein Ergebnis geliefert …“ mit dem Hinweis, dass ein Fehlerbericht gesendet wurde, und dem Verweis auf den Hilfe-Assistenten („Log senden“). Die Karte verschwindet, sobald wieder ein Optimierungsergebnis ankommt. Keine Änderung in Bubble nötig (`error_message` ist ein Freitext).
+
 ## 0.0.45.427
 
 * **Heizung Soll-Temperatur: Aufteilung bei Preissprüngen innerhalb der Stunde liefert jetzt keine Zacken mehr.** Springt der Preis um :15 oder :30, gilt davor der Sollwert, mit dem die Vorstunde geendet hat, danach der Sollwert der Stunde selbst. Springt er um :45, gilt davor der Sollwert der Stunde, danach der der Folgestunde. Bisher nahmen zwei benachbarte Stunden mit Sprung jeweils die Werte der Nachbarstunde (z. B. 22 → 20 → 21 → 19 °C statt 22 → 21 → 20 → 19 °C). Jetzt folgt der Verlauf der Reihenfolge der Optimierer-Werte.
