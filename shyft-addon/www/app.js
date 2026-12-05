@@ -9762,6 +9762,15 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
 
     const baseline = paddingTop + plotHeight;
     let lineMarkup, areaMarkup;
+    // Gestrichelte Teile bestehen aus vielen kurzen Einzelpfaden (Viertelstunde auf dem Handy nur 1-2 px), jeder Pfad beginnt
+    // das Muster sonst von vorn und wirkt durchgezogen. Deshalb das Muster per dashoffset ueber die Pfade fortlaufen lassen.
+    let dashRun = 0;
+    const dashAttrFor = (i, length) => {
+        if (dashedFromIndex === null || i < dashedFromIndex) return '';
+        const attr = `stroke-dasharray="5,4" stroke-dashoffset="${(dashRun % 9).toFixed(1)}"`;
+        dashRun += length;
+        return attr;
+    };
     if (stepped) {
         // one path per segment so each can be colored by its own (held-flat) value; the vertical
         // "jump" connecting two segments is split at any colorBands threshold it crosses (see
@@ -9773,18 +9782,17 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
             const color = colorBands ? colorForValue(scaledValues[i]) : colorForSlope(scaledValues[i], scaledValues[i + 1]);
             // Nutzer-Vorgabe (Strompreis): ab dashedFromIndex (jenseits des bekannten Awattar-Fensters)
             // gestrichelt statt durchgezogen - reine Prognose statt bekanntem/veroeffentlichtem Preis.
-            const dashAttr = (dashedFromIndex !== null && i >= dashedFromIndex) ? 'stroke-dasharray="5,4"' : '';
             const [x0, y0] = points[i];
             const [x1] = points[i + 1];
-            lineParts.push(`<path d="M${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y0.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2" ${dashAttr} />`);
+            lineParts.push(`<path d="M${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y0.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2" ${dashAttrFor(i, x1 - x0)} />`);
             areaParts.push(`<path d="M${x0.toFixed(1)},${primaryBottom.toFixed(1)} L${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${primaryBottom.toFixed(1)} Z" fill="${color}" opacity="0.15" stroke="none" />`);
             const [, yNext] = points[i + 1];
             if (colorBands) {
                 for (const seg of splitJumpByBands(scaledValues[i], scaledValues[i + 1], y0, yNext)) {
-                    lineParts.push(`<path d="M${x1.toFixed(1)},${seg.y0.toFixed(1)} L${x1.toFixed(1)},${seg.y1.toFixed(1)}" fill="none" stroke="${seg.color}" stroke-width="2" ${dashAttr} />`);
+                    lineParts.push(`<path d="M${x1.toFixed(1)},${seg.y0.toFixed(1)} L${x1.toFixed(1)},${seg.y1.toFixed(1)}" fill="none" stroke="${seg.color}" stroke-width="2" ${dashAttrFor(i, Math.abs(seg.y1 - seg.y0))} />`);
                 }
             } else {
-                lineParts.push(`<path d="M${x1.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${yNext.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2" ${dashAttr} />`);
+                lineParts.push(`<path d="M${x1.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${yNext.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2" ${dashAttrFor(i, Math.abs(yNext - y0))} />`);
             }
         }
         lineMarkup = lineParts.join('');
@@ -9796,10 +9804,9 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
             if (hidePrimarySeg(i)) continue;
             if (fineP.length >= 2 && i < dashedFromIndex) continue;  // Ist-Teil kommt aus den feinen Punkten (fineMarkup)
             const color = colorForSlope(scaledValues[i], scaledValues[i + 1]);
-            const dashAttr = (dashedFromIndex !== null && i >= dashedFromIndex) ? 'stroke-dasharray="5,4"' : '';
             const [x0, y0] = points[i];
             const [x1, y1] = points[i + 1];
-            lineParts.push(`<path d="M${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y1.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2" ${dashAttr} />`);
+            lineParts.push(`<path d="M${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y1.toFixed(1)}" fill="none" stroke="${color}" stroke-width="2" ${dashAttrFor(i, Math.hypot(x1 - x0, y1 - y0))} />`);
             areaParts.push(`<path d="M${x0.toFixed(1)},${primaryBottom.toFixed(1)} L${x0.toFixed(1)},${y0.toFixed(1)} L${x1.toFixed(1)},${y1.toFixed(1)} L${x1.toFixed(1)},${primaryBottom.toFixed(1)} Z" fill="${color}" opacity="0.15" stroke="none" />`);
         }
         lineMarkup = lineParts.join('');

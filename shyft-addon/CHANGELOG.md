@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.429
+
+* **Fix: Strompreis-Chart zeigt die Prognose wieder gestrichelt.** Seit den 15-Minuten-Preisen waren die einzelnen Linienstücke auf dem Handy kürzer als ein Strich, jedes begann das Muster von vorn und die Prognose wirkte durchgezogen. Das Strichmuster läuft jetzt über die Stücke hinweg fort.
+
 ## 0.0.45.428
 
 * **Kein Optimierungsergebnis: Fehlerbericht mit kurzer Diagnose und Hinweis für den Nutzer.** Kommt nach dem Senden an shyft-power kein Ergebnis (nach 10 Minuten Nachfragen bzw. nach den Timeout-Wiederholungen), hängt das Add-on dem automatischen Fehlerbericht jetzt eine kurze Diagnose an: HTTP-Status und Antwortauszug des Sendens (`update_site_addon`, höchstens die letzten drei Versuche), Ergebnis der letzten Nachfrage und den Zeitpunkt der letzten erfolgreichen Optimierung. Kein Add-on-Log, keine Geräte, Entity-IDs, Sensorwerte oder Preise; Zugangsdaten werden geschwärzt, jeder Textteil ist gekürzt. Bisher blieb ein stiller Fehler (z. B. HTTP 500 oder Zeitüberschreitung beim Senden) für shyft-power unsichtbar. Der Nutzer sieht dazu oben die Problem-Karte „Die Optimierung hat kein Ergebnis geliefert …“ mit dem Hinweis, dass ein Fehlerbericht gesendet wurde, und dem Verweis auf den Hilfe-Assistenten („Log senden“). Die Karte verschwindet, sobald wieder ein Optimierungsergebnis ankommt. Keine Änderung in Bubble nötig (`error_message` ist ein Freitext).
