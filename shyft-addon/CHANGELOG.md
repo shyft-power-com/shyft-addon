@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.430
+
+* **Optimierung: Scheitert schon das Senden, wartet das Add-on nicht mehr 10 Minuten; Netzwerkfehler des Nutzers werden nicht mehr gemeldet.** Bisher lief nach einem gescheiterten Senden an shyft-power (z. B. DNS-Fehler) trotzdem das ganze Warten auf ein Ergebnis und endete mit einem Fehlerbericht „kein Optimierungsergebnis“. Jetzt gilt: Kommt keine Antwort von shyft-power, weil das Netzwerk des Nutzers scheitert (DNS, Verbindung, TLS, Zeitüberschreitung), gibt es nur eine Logzeile – kein Warten, kein Fehlerbericht, der nächste stündliche Lauf sendet erneut. Lehnt shyft-power das Senden mit einem anderen Fehlerstatus ab (z. B. 500) oder scheitert das Add-on selbst unerwartet, geht sofort ein Fehlerbericht (`optimizer_send_failed`, mit der Diagnose aus 0.0.45.428) an shyft-power, und der Nutzer sieht die Problem-Karte „Die Daten konnten nicht an shyft-power übergeben werden …“ mit Verweis auf „Log senden“. Kommt nach erfolgreichem Senden kein Ergebnis, wird weiter gemeldet – außer alle Nachfragen scheiterten nur am Netzwerk des Nutzers. HTTP 400 (Version zu alt) und 401 (Zugangsschlüssel) laufen unverändert.
+
 ## 0.0.45.429
 
 * **Fix: Strompreis-Chart zeigt die Prognose wieder gestrichelt.** Seit den 15-Minuten-Preisen waren die einzelnen Linienstücke auf dem Handy kürzer als ein Strich, jedes begann das Muster von vorn und die Prognose wirkte durchgezogen. Das Strichmuster läuft jetzt über die Stücke hinweg fort.

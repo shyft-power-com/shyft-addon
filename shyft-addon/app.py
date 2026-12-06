@@ -1,6 +1,6 @@
 from sync_service import SyncService, convert_to_expected_unit, compute_wallbox_max_kw, is_demo_sensor, get_demo_value, feed_in_limit_kw, heating_rod_active, heating_rod_power_kw, dhw_max_temp_c, mapped_entity_id, resolve_dhw_activated, static_sensor_state, static_sensor_number, is_static_number_value, STATIC_NUMBER_SENSOR_KEYS, STATIC_SENSOR_ON, STATIC_SENSOR_OFF
 from homeassistant_adapter import HomeAssistantAdapter, EntityState
-from shyft_adapter import ShyftAdapter
+from shyft_adapter import ShyftAdapter, is_network_error
 from constants import DEV_ACCESS_KEY_PREFIX
 from live_entity_watcher import LiveEntityWatcher
 import problem_registry
@@ -1834,11 +1834,14 @@ def sync_site_data(optimizer_period_override=None, _wait_attempt=1):
         print("[Shyft] update_site_addon abgelehnt (HTTP 401): shyft_access_key ungueltig oder abgelaufen.")
         problem_registry.register(ACCESS_KEY_PROBLEM_ID, ACCESS_KEY_PROBLEM_MESSAGE)
         return result
+    if _handle_optimizer_send_failure(result, optimizer_period, _wait_attempt):
+        return result  # Senden gescheitert: es laeuft keine Optimierung, also nicht 10 Minuten auf ein Ergebnis warten
     if external_status is not None and external_status < 300:
         problem_registry.clear(ADDON_VERSION_PROBLEM_ID)
         problem_registry.clear(ACCESS_KEY_PROBLEM_ID)
     _last_site_data_submit["at"] = submitted_at
     _record_price_horizon_used(config)
+    _optimizer_diag["poll_network_only"] = None
     try:
         schedule_optimizer_result_wait(submitted_at, optimizer_period, attempt=_wait_attempt)
     except Exception as e:
@@ -14561,7 +14564,7 @@ def _check_optimizer_result(submitted_at, optimizer_period, attempt, is_last, si
         result = shyft_adapter.get_input_output_csv(user_id, since=submitted_at)
     except Exception as e:
         print("[Shyft] Nachfrage nach Optimierungsergebnis fehlgeschlagen:", repr(e))
-        _record_optimizer_poll_diag(f"Fehler: {type(e).__name__}: {e}")
+        _record_optimizer_poll_diag(f"Fehler: {type(e).__name__}: {e}", network=is_network_error(e))
         if is_last:
             _handle_optimizer_wait_exhausted(submitted_at, optimizer_period, attempt)
         return
@@ -14571,7 +14574,7 @@ def _check_optimizer_result(submitted_at, optimizer_period, attempt, is_last, si
     if not optimizer_run:
         # get_input_output_csv wirft nicht, sondern liefert bei Fehlern {"status": "error", "message": ...} - das ist hier sonst nicht von "noch nichts da" zu unterscheiden
         if (result or {}).get("status") == "error":
-            _record_optimizer_poll_diag(f"Fehler: {(result or {}).get('message')}")
+            _record_optimizer_poll_diag(f"Fehler: {(result or {}).get('message')}", network=bool((result or {}).get("network_error")))
         else:
             _record_optimizer_poll_diag("Antwort ohne Optimierungslauf")
         if is_last:
@@ -14629,11 +14632,13 @@ def _optimizer_run_indicates_timeout(optimizer_run):
 # ----------------------------------------------------------------------------
 OPTIMIZER_PROBLEM_ID = "optimizer_no_result"
 OPTIMIZER_PROBLEM_MESSAGE = "Die Optimierung hat kein Ergebnis geliefert, der Einsatzplan wird deshalb nicht aktualisiert."
+OPTIMIZER_SEND_PROBLEM_MESSAGE = "Die Daten konnten nicht an shyft-power übergeben werden, der Einsatzplan wird deshalb nicht aktualisiert."
 OPTIMIZER_PROBLEM_REPORT_SENT = " Ein Fehlerbericht wurde automatisch an shyft-power gesendet."
 OPTIMIZER_PROBLEM_SUPPORT_HINT = " Besteht das Problem weiter, öffne den Hilfe-Assistenten (Symbol unten rechts) und sende uns über „Log senden“ dein Log."
 OPTIMIZER_DIAG_TEXT_CHARS = 200
 OPTIMIZER_DIAG_MAX_SENDS = 3
-_optimizer_diag = {"sends": [], "poll": None}
+# poll_network_only: None = noch keine Nachfrage seit dem Senden, True = alle bisherigen scheiterten nur am Netzwerk des Nutzers
+_optimizer_diag = {"sends": [], "poll": None, "poll_network_only": None}
 
 
 def _optimizer_diag_clean(text, limit=OPTIMIZER_DIAG_TEXT_CHARS):
@@ -14662,8 +14667,10 @@ def _record_optimizer_send_diag(submitted_at, optimizer_period, attempt, result)
         print("[Shyft] Optimizer-Diagnose (Senden) konnte nicht festgehalten werden:", repr(e))
 
 
-def _record_optimizer_poll_diag(outcome):
+def _record_optimizer_poll_diag(outcome, network=False):
     try:
+        previous = _optimizer_diag.get("poll_network_only")
+        _optimizer_diag["poll_network_only"] = network if previous is None else (previous and network)
         _optimizer_diag["poll"] = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"), "outcome": _optimizer_diag_clean(outcome)}
     except Exception as e:
         print("[Shyft] Optimizer-Diagnose (Nachfrage) konnte nicht festgehalten werden:", repr(e))
@@ -14695,7 +14702,7 @@ def _optimizer_diagnostics_text():
     return "Diagnose: " + " | ".join(parts)
 
 
-def _report_optimizer_failure(error_type, message):
+def _report_optimizer_failure(error_type, message, problem_message=OPTIMIZER_PROBLEM_MESSAGE):
     "Fehlerbericht (mit Diagnose) an shyft-power und Problem-Karte fuer den Nutzer. Wirft nie."
     try:
         sent = log_error_to_shyft("optimizer_wait", error_type, f"{message}\n{_optimizer_diagnostics_text()}")
@@ -14704,7 +14711,38 @@ def _report_optimizer_failure(error_type, message):
         sent = False
     problem_registry.register(
         OPTIMIZER_PROBLEM_ID,
-        OPTIMIZER_PROBLEM_MESSAGE + (OPTIMIZER_PROBLEM_REPORT_SENT if sent else "") + OPTIMIZER_PROBLEM_SUPPORT_HINT)
+        problem_message + (OPTIMIZER_PROBLEM_REPORT_SENT if sent else "") + OPTIMIZER_PROBLEM_SUPPORT_HINT)
+
+
+def _optimizer_send_failure(result):
+    """Wie ist das Senden an update_site_addon ausgegangen? None = angenommen (2xx), "network" = keine Antwort von shyft-power, weil das
+    Netzwerk des Nutzers scheiterte (DNS, Verbindung, Zeitueberschreitung), "backend" = Bubble lehnte ab (anderer Status) oder ein
+    unerwarteter Fehler im Add-on. Die Status 400/401 behandelt sync_site_data vorher mit eigener Karte."""
+    try:
+        data = json.loads(result)
+    except (TypeError, ValueError):
+        return "backend"
+    status = data.get("external_status")
+    if status is not None:
+        return None if status < 300 else "backend"
+    return "network" if data.get("network_error") else "backend"
+
+
+def _handle_optimizer_send_failure(result, optimizer_period, attempt):
+    """True, wenn das Senden scheiterte (dann laeuft keine Optimierung - nicht auf ein Ergebnis warten). Netzwerkfehler des Nutzers werden
+    nur protokolliert (kein Fehlerbericht: weder Add-on noch Backend sind schuld, der naechste stuendliche Lauf sendet erneut); alles
+    andere geht sofort mit Diagnose an shyft-power und erscheint als Problem-Karte."""
+    failure = _optimizer_send_failure(result)
+    if failure is None:
+        return False
+    if failure == "network":
+        print("[Shyft] update_site_addon: keine Verbindung zu shyft-power (Netzwerk) - kein Warten auf ein Ergebnis, kein Fehlerbericht; der nächste stündliche Lauf sendet erneut.")
+        return True
+    _report_optimizer_failure(
+        "optimizer_send_failed",
+        f"update_site_addon wurde nicht angenommen (Versuch {attempt}, optimizer_period={optimizer_period}).",
+        OPTIMIZER_SEND_PROBLEM_MESSAGE)
+    return True
 
 
 def _handle_optimizer_timeout(submitted_at, optimizer_period, attempt):
@@ -14723,6 +14761,9 @@ def _handle_optimizer_timeout(submitted_at, optimizer_period, attempt):
 def _handle_optimizer_wait_exhausted(submitted_at, optimizer_period, attempt):
     "Nach der letzten geplanten Nachfrage (siehe OPTIMIZER_WAIT_POLL_DELAYS_MINUTES) kam kein Ergebnis - Fehler an shyft-power melden."
     _clear_pending_optimizer_wait()
+    if _optimizer_diag.get("poll_network_only"):
+        print("[Shyft] Kein Optimierungsergebnis, aber alle Nachfragen scheiterten am Netzwerk - kein Fehlerbericht (kein Fehler von Add-on oder shyft-Backend).")
+        return
     _report_optimizer_failure(
         "optimizer_no_result",
         f"Nach {OPTIMIZER_WAIT_POLL_DELAYS_MINUTES[-1]} Minuten kein Optimierungsergebnis erhalten (Versuch {attempt}, optimizer_period={optimizer_period}).",
