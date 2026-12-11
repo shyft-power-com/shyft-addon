@@ -6,6 +6,7 @@ from live_entity_watcher import LiveEntityWatcher
 import problem_registry
 import assistant
 import pv_forecast
+import effective_price
 import base_case
 import ev_tiers
 import energy_archive
@@ -14207,6 +14208,10 @@ def _write_dashboard_cache(input_csv, output_csv, creation_date_ms, optimizer_ru
     recompute_actions_from_optimizer_run(input_csv, output_csv, creation_date_ms, optimizer_run_id, base)
     _record_energy_archive_plan_contribution(input_csv, output_csv, creation_date_ms, base)
     _record_household_savings_snapshot()
+    try:
+        push_effective_price_sensor()
+    except Exception as e:
+        print("[Shyft] Strompreis-Sensor: Push nach neuem Optimierungslauf fehlgeschlagen:", repr(e))
 
 
 # Kaltstart-Fallback fuer _fetch_newest_optimizer_run, wenn noch gar kein Lauf gecacht ist - danach
@@ -14388,6 +14393,65 @@ def push_pv_forecast_sensor():
         )
     except Exception as e:
         print("[Shyft] PV-Prognose-Sensor: Push nach Home Assistant fehlgeschlagen:", repr(e))
+
+
+# Home-Assistant-Entity-Id fuer den effektiven Strompreis aus der Optimierung (siehe effective_price.py) - gewichtet aus
+# PV-, Batterie-, BHKW- und Netzstrom statt reinem Boersenpreis, z.B. fuer eigene Automationen ("Spuelmaschine in die
+# guenstigste Stunde schieben"). Struktur wie sensor.shyft_pv_prognose: State = laufende Stunde, 'forecast' = alle
+# Plan-Stunden ab jetzt.
+EFFECTIVE_PRICE_SENSOR_ENTITY_ID = "sensor.shyft_strompreis"
+
+
+def push_effective_price_sensor():
+    """Veroeffentlicht den effektiven Strompreis je Plan-Stunde des zuletzt gecachten Optimierungslaufs als
+    Home-Assistant-Sensor (REST-Push). State = Preis der JETZT laufenden Stunde (EUR/kWh); 'forecast' traegt alle
+    Plan-Stunden ab der laufenden Stunde mit 'price' (effektiv) und 'grid_price' (Netzpreis p_buy). Aufgerufen nach
+    jedem frischen Optimierungslauf (_write_dashboard_cache), stuendlich (Cron) und beim Addon-Start. No-op im
+    Demomodus (Demo-Preise wuerden echte Automationen steuern) und ohne gecachten Lauf."""
+    if is_demo_mode():
+        return
+    try:
+        with open(DASHBOARD_CACHE_PATH, "r") as f:
+            cache = json.load(f)
+    except Exception:
+        return
+    creation_date_ms = cache.get("creation_date")
+    if creation_date_ms is None:
+        return
+    try:
+        hours = effective_price.compute_hourly_prices(cache.get("input_csv"), cache.get("output_csv"))
+    except Exception as e:
+        print("[Shyft] Strompreis-Sensor: Berechnung fehlgeschlagen:", repr(e))
+        return
+
+    tz = get_ha_timezone()
+    start_utc = datetime.fromtimestamp(creation_date_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
+    current_hour_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    forecast = []
+    for i, h in enumerate(hours):
+        hour_utc = start_utc + timedelta(hours=i)
+        if hour_utc < current_hour_utc:
+            continue
+        forecast.append({"datetime": hour_utc.astimezone(tz).isoformat(), "price": h["price"], "grid_price": h["grid_price"]})
+    if not forecast:
+        return  # Plan liegt komplett in der Vergangenheit - keinen veralteten Wert als aktuell melden
+
+    try:
+        homeassistant_adapter.set_entity_state(
+            EFFECTIVE_PRICE_SENSOR_ENTITY_ID,
+            forecast[0]["price"],
+            attributes={
+                "unit_of_measurement": "EUR/kWh",
+                "state_class": "measurement",
+                "friendly_name": "Strompreis effektiv (shyft-power)",
+                "icon": "mdi:cash-clock",
+                "grid_price": forecast[0]["grid_price"],
+                "plan_created": start_utc.astimezone(tz).isoformat(),
+                "forecast": forecast,
+            },
+        )
+    except Exception as e:
+        print("[Shyft] Strompreis-Sensor: Push nach Home Assistant fehlgeschlagen:", repr(e))
 
 
 def _pv_power_history_pairs(pv_entity_id, days):
@@ -15217,6 +15281,10 @@ def push_pv_forecast_sensor_periodically():
     with app.app_context():
         push_pv_forecast_sensor()
 
+def push_effective_price_sensor_periodically():
+    with app.app_context():
+        push_effective_price_sensor()
+
 def calibrate_pv_forecast_periodically():
     with app.app_context():
         calibrate_pv_forecast()
@@ -15380,6 +15448,9 @@ scheduler.add_job(calibrate_pv_forecast_periodically, 'cron', hour="22", minute=
 # 3-stuendlichen Wetter-Abrufen stundenaktuell - der State soll immer die JETZT laufende Stunde
 # zeigen, nicht bis zu 3h alt sein.
 scheduler.add_job(push_pv_forecast_sensor_periodically, 'cron', minute="0")
+# Strompreis-Sensor (siehe push_effective_price_sensor) zum Stundenwechsel auf die neue laufende Stunde weiterschieben -
+# frische Optimierungslaeufe pushen zusaetzlich direkt aus _write_dashboard_cache.
+scheduler.add_job(push_effective_price_sensor_periodically, 'cron', minute="0", second="5")
 # Bubbles Strompreisprognose wird dort um 05:59 und 17:59 (Europe/Berlin) aktualisiert - das Add-on holt sie einige Minuten danach (ohne Wiederholung:
 # ist sie unveraendert, faellt der Lauf aus), damit es zweimal taeglich den aktuellsten Stand hat (siehe refresh_bubble_price_prediction).
 for _refresh_hour, _refresh_minute in BUBBLE_PRICE_PREDICTION_REFRESH_TIMES:
@@ -15429,6 +15500,11 @@ if __name__ == "__main__":
         sync_dashboard_chart_data()
     except Exception as e:
         print("Failed to sync dashboard chart data at startup:", repr(e))
+
+    try:
+        push_effective_price_sensor()
+    except Exception as e:
+        print("Failed to push effective price sensor at startup:", repr(e))
 
     log_cached_plan_diagnostic()
 
