@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.432
+
+* **Modul 3: Netzbetreiber wählen, Werte werden automatisch eingetragen.** Im Stromtarif "Dynamischer Tarif + variable Netzentgelte" füllt die Auswahl Netzentgelte (inkl. MwSt.), Zeitfenster und Quartale aus der Par14a-Database aus. Dazu trägst du einmal die übrigen Preisbestandteile (Steuer, Umlagen, Marge) ein. Ab dem Jahreswechsel fordert dich das Add-on auf, die Werte zu aktualisieren oder zu bestätigen.
+
 ## 0.0.45.431
 
 * **Neuer Sensor `sensor.shyft_strompreis`: effektiver Strompreis aus der Optimierung.** Nicht der Börsenpreis, sondern die tatsächlichen Stromkosten je kWh laut Plan: `costs_opt` geteilt durch den Verbrauch `X_sum` der Stunde. Da PV- und Batteriestrom in `costs_opt` nichts kosten, ist das automatisch der gewichtete Preis aus PV-, Batterie- und Netzstrom; bei (fast) keinem Verbrauch gilt der Netzpreis. Aufbau wie die PV-Prognose: Zustand = Preis der laufenden Stunde in EUR/kWh, Attribut `forecast` = alle Plan-Stunden ab jetzt mit `price` (effektiv) und `grid_price` (Netzpreis). Aktualisiert nach jedem neuen Optimierungslauf, zu jeder vollen Stunde und beim Start. Im Demomodus wird kein Sensor gesetzt. Gedacht für eigene Automationen, z. B. die Spülmaschine in die günstigste Stunde schieben.

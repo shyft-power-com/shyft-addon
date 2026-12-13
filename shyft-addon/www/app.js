@@ -1096,6 +1096,11 @@ async function saveConfigurationNow() {
         "electricityNetzentgeltStandardCent": configData["electricityNetzentgeltStandardCent"] ?? null,
         "electricityNetzentgeltWindows": configData["electricityNetzentgeltWindows"] ?? [],
         "electricityNetzentgeltQuarters": configData["electricityNetzentgeltQuarters"] ?? [],
+        "electricityGridOperatorId": configData["electricityGridOperatorId"] ?? '',
+        "electricityGridOperatorName": configData["electricityGridOperatorName"] ?? '',
+        "electricityGridOperatorYear": configData["electricityGridOperatorYear"] ?? null,
+        "electricityGridFeeCent": configData["electricityGridFeeCent"] ?? null,
+        "electricityNetzentgeltOtherCent": configData["electricityNetzentgeltOtherCent"] ?? null,
         "electricitySellCent": configData["electricitySellCent"] ?? null,
         "electricitySellMode": configData["electricitySellMode"] ?? 'feed_in_tariff',
         "electricityDirectMarketingCostCent": configData["electricityDirectMarketingCostCent"] ?? null,
@@ -1599,7 +1604,8 @@ async function renderSystemHealth() {
         const fieldId = actionFailedFieldId(problem.id) || deviceDeviationProblemFieldId(problem.id) || availability.fieldId;
         // Abweichungen (device_deviation) nur melden, das Sensorfeld nicht rot umranden: an der Sensorauswahl laesst sich nichts aendern.
         if (fieldId && !deviceDeviationKey(problem.id)) errorFieldIds.push(fieldId);
-        const sectionKey = actionFailedProblemSectionKey(problem.id) || deviceDeviationProblemSectionKey(problem.id) || availability.sectionKey;
+        const sectionKey = actionFailedProblemSectionKey(problem.id) || deviceDeviationProblemSectionKey(problem.id) || availability.sectionKey
+            || (problem.id === 'grid_fee_year' ? 'strom' : null);
         list.appendChild(buildProblemListItem(problem.message, sectionKey, fieldId, sensorProblemHaLink(problem.id)));
     }
     for (const warning of warnings) {
@@ -2853,6 +2859,7 @@ function buildElectricityTariffControl() {
             note.className = 'electricityHint';
             note.textContent = 'Die Börsenpreise (Brutto, EPEX Day-Ahead) werden automatisch von der Strombörse abgerufen. Lege zuerst fest, wann welche Tarifstufe gilt (§14a, Modul 3): in den unten gewählten Quartalen gilt in den Hochtarif-Zeitfenstern der Hochtarif, in den Niedertarif-Zeitfenstern der Niedertarif und zu allen übrigen Zeiten der Standardtarif - außerhalb der gewählten Quartale durchgehend der Standardtarif. Überlappen sich zwei Zeitfenster, gilt der Hochtarif. Trag danach pro Tarifstufe alle fixen Preisbestandteile ein (zeitvariables Netzentgelt plus Abgaben, Umlagen, Stromsteuer, Lieferantenmarge und Mehrwertsteuer) - sie werden auf den jeweiligen Börsen-Stundenpreis addiert.';
             panels.appendChild(note);
+            panels.appendChild(buildGridOperatorPanel(() => { renderPanels(m); autoSave(); }));
             panels.appendChild(buildHtWindowEditor('electricityNetzentgeltWindows',
                 'Noch keine Zeitfenster - ohne Fenster gilt durchgehend der Standardtarif.',
                 {withTariff: true}));
@@ -3270,6 +3277,207 @@ function buildNetzentgeltQuarterField() {
         list.appendChild(label);
     }
     wrap.appendChild(list);
+    return wrap;
+}
+
+// Netzbetreiber-Auswahl fuer Modul 3 (siehe grid_fees.py): fuellt Netzentgelte, Zeitfenster und Quartale aus.
+// Die drei Modul-3-Werte der Konfiguration sind Gesamtpreise, deshalb: Netzentgelt aus der Datenbank
+// (electricityGridFeeCent) + uebrige Preisbestandteile des Nutzers (electricityNetzentgeltOtherCent).
+// gridFeeState ueberlebt das Neuzeichnen der Tarif-Felder.
+const gridFeeState = {pending: null, message: null, operators: null};
+const GRID_FEE_TARIFF_KEYS = {
+    ht: 'electricityNetzentgeltHtCent', st: 'electricityNetzentgeltStandardCent', nt: 'electricityNetzentgeltNtCent',
+};
+
+function setGridFeeTotals() {
+    const fees = configData['electricityGridFeeCent'];
+    const other = configData['electricityNetzentgeltOtherCent'];
+    if (!fees || other === null || other === undefined) return false;
+    for (const [tariff, key] of Object.entries(GRID_FEE_TARIFF_KEYS)) {
+        configData[key] = Math.round((fees[tariff] + other) * 100) / 100;
+        markConfigFieldTouched(key);
+    }
+    return true;
+}
+
+function applyGridFees(data) {
+    const fmt = (v) => (v === null || v === undefined || v === '') ? '–' : Number(v).toLocaleString('de-DE', {minimumFractionDigits: 2});
+    const before = Object.fromEntries(Object.entries(GRID_FEE_TARIFF_KEYS).map(([t, key]) => [t, configData[key]]));
+    configData['electricityGridOperatorId'] = data.operator.id;
+    configData['electricityGridOperatorName'] = data.operator.name;
+    configData['electricityGridOperatorYear'] = data.operator.year;
+    configData['electricityGridFeeCent'] = data.fees;
+    configData['electricityNetzentgeltWindows'] = data.windows;
+    configData['electricityNetzentgeltQuarters'] = data.quarters;
+    setGridFeeTotals();
+    gridFeeState.pending = null;
+    const times = (tariff) => data.windows.filter(w => w.weekday === 0 && w.tariff === tariff)
+        .map(w => `${htClockText(w.from, w.fromMinute || 0)}-${htClockText(w.to, w.toMinute || 0)}`).join(', ') || '–';
+    const line = (label, tariff) => `${label}: ${fmt(data.fees[tariff])} Netzentgelt + ${fmt(configData['electricityNetzentgeltOtherCent'])} übrige = `
+        + `${fmt(configData[GRID_FEE_TARIFF_KEYS[tariff]])} ct/kWh (vorher ${fmt(before[tariff])})`;
+    gridFeeState.message = {
+        title: `Werte ${data.operator.year} von ${data.operator.name} übernommen. Bitte prüfen:`,
+        lines: [line('Niedertarif', 'nt'), line('Standardtarif', 'st'), line('Hochtarif', 'ht'),
+            `Zeitfenster Niedertarif: ${times('nt')}`, `Zeitfenster Hochtarif: ${times('ht')}`,
+            `Quartale: ${data.quarters.map(q => 'Q' + q).join(', ')}`,
+            ...data.warnings.map(w => '⚠ ' + w)],
+        url: data.url,
+    };
+}
+
+function buildGridOperatorPanel(rerender) {
+    const wrap = document.createElement('div');
+    const el = (tag, className, text) => {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text) node.textContent = text;
+        return node;
+    };
+    const button = (text, onClick) => {
+        const node = el('button', 'htWindowAddButton', text);
+        node.type = 'button';
+        node.addEventListener('click', onClick);
+        return node;
+    };
+    const status = el('p', 'electricityHint');
+    status.hidden = true;
+    const say = (text) => { status.textContent = text; status.hidden = !text; };
+    const hasOther = () => typeof configData['electricityNetzentgeltOtherCent'] === 'number';
+
+    async function fetchFees(id) {
+        say('Ruft die Werte ab …');
+        let data;
+        try {
+            data = await getJson(insideHomeAssistant + '/electricity/grid-operators/' + encodeURIComponent(id));
+        } catch (err) {
+            console.log(err);
+            data = {ok: false, error: 'Werte konnten nicht abgerufen werden. Bitte später erneut versuchen.'};
+        }
+        if (!data.ok) {
+            say(data.error);
+            return;
+        }
+        if (hasOther()) {
+            applyGridFees(data);
+        } else {
+            gridFeeState.pending = data;
+            gridFeeState.message = null;
+        }
+        rerender();
+    }
+
+    const operatorId = configData['electricityGridOperatorId'];
+    const savedYear = configData['electricityGridOperatorYear'];
+    const year = new Date().getFullYear();
+
+    if (operatorId && savedYear < year) {
+        const ask = el('div', 'gridFeeYearPrompt');
+        ask.appendChild(el('strong', null, `Neues Jahr: Netzentgelte für ${year} bestätigen`));
+        ask.appendChild(el('p', 'electricityHint', `Deine Werte stammen aus ${savedYear}. Rufe die neuen Werte ab oder bestätige die bisherigen. Prüfe auch die übrigen Preisbestandteile, Umlagen und Steuern können sich ebenfalls ändern.`));
+        ask.append(
+            button(`Werte ${year} abrufen und übernehmen`, () => fetchFees(operatorId)),
+            button('Bisherige Werte bestätigen', () => {
+                configData['electricityGridOperatorYear'] = year;
+                gridFeeState.message = null;
+                rerender();
+            }));
+        wrap.appendChild(ask);
+    }
+
+    wrap.appendChild(el('p', 'electricityHint', 'Netzbetreiber wählen: Netzentgelte (inkl. MwSt.), Zeitfenster und Quartale werden automatisch ausgefüllt. Du findest ihn auf deiner Stromrechnung oder über vnbdigital.de. Nicht dabei? Dann trag die Werte unten von Hand ein.'));
+    const search = el('input', 'sensorInput gridOperatorSearch');
+    search.type = 'search';
+    search.placeholder = 'Netzbetreiber, PLZ oder Ort suchen …';
+    search.value = gridFeeState.pending ? gridFeeState.pending.operator.name : (configData['electricityGridOperatorName'] || '');
+    const results = el('div', 'gridOperatorResults');
+    results.hidden = true;
+    wrap.append(search, results, status);
+
+    async function showResults() {
+        if (!gridFeeState.operators) {
+            say('Lädt die Netzbetreiber …');
+            try {
+                const data = await getJson(insideHomeAssistant + '/electricity/grid-operators');
+                if (!data.ok) {
+                    say(data.error);
+                    return;
+                }
+                gridFeeState.operators = data.operators;
+                say('');
+            } catch (err) {
+                console.log(err);
+                say('Netzbetreiber konnten nicht geladen werden. Bitte später erneut versuchen.');
+                return;
+            }
+        }
+        // Nach einer Auswahl steht der Name im Feld - dann wieder alle anbieten
+        const typed = search.value === configData['electricityGridOperatorName'] ? '' : search.value;
+        const words = typed.toLowerCase().split(/\s+/).filter(Boolean);
+        const hits = gridFeeState.operators.filter(o => words.every(w => `${o.name} ${o.place}`.toLowerCase().includes(w)));
+        results.replaceChildren(...hits.slice(0, 30).map(o => {
+            const item = el('button', 'gridOperatorResult', o.place ? `${o.name} (${o.place})` : o.name);
+            item.type = 'button';
+            item.addEventListener('click', () => {
+                search.value = o.name;
+                results.hidden = true;
+                fetchFees(o.id);
+            });
+            return item;
+        }));
+        if (!hits.length) results.appendChild(el('p', 'electricityHint', 'Kein Treffer.'));
+        if (hits.length > 30) results.appendChild(el('p', 'electricityHint', `${hits.length - 30} weitere, bitte genauer suchen.`));
+        results.hidden = false;
+    }
+    search.addEventListener('focus', showResults);
+    search.addEventListener('input', showResults);
+    // die Suchfeld-Events sollen nicht die Pruefzeilen (Boersenpreis-Abruf) ausloesen
+    for (const name of ['input', 'change']) search.addEventListener(name, (e) => e.stopPropagation());
+
+    const otherField = buildConfigNumberField({
+        label: 'Übrige Preisbestandteile (brutto)',
+        tooltip: 'Alles, was außer dem Netzentgelt zum Börsenpreis dazukommt: Stromsteuer, Konzessionsabgabe, Umlagen, Lieferantenmarge und Mehrwertsteuer. Wird auf das Netzentgelt jeder Tarifstufe addiert.',
+        id: 'electricity_netzentgelt_other_cent', configKey: 'electricityNetzentgeltOtherCent', placeholder: 'z.B. 10', step: '0.01', unit: 'ct/kWh',
+    });
+    otherField.querySelector('input').addEventListener('change', () => {
+        if (!hasOther()) return;
+        if (gridFeeState.pending) applyGridFees(gridFeeState.pending);
+        else if (!setGridFeeTotals()) return;
+        rerender();
+    });
+    wrap.appendChild(otherField);
+
+    if (gridFeeState.pending) {
+        wrap.appendChild(el('p', 'electricityHint', 'Trag jetzt noch die übrigen Preisbestandteile ein, dann werden die Werte übernommen.'));
+    }
+    if (gridFeeState.message) {
+        const box = el('div', 'gridFeeResult');
+        box.appendChild(el('strong', null, gridFeeState.message.title));
+        const list = el('ul');
+        list.append(...gridFeeState.message.lines.map(text => el('li', null, text)));
+        box.appendChild(list);
+        if (gridFeeState.message.url) {
+            const link = el('a', null, 'Preisblatt öffnen (Preise dort ohne MwSt.)');
+            Object.assign(link, {href: gridFeeState.message.url, target: '_blank', rel: 'noopener'});
+            box.appendChild(link);
+        }
+        wrap.appendChild(box);
+    }
+    if (operatorId) {
+        wrap.appendChild(button('Netzbetreiber entfernen', () => {
+            configData['electricityGridOperatorId'] = '';
+            configData['electricityGridOperatorName'] = '';
+            configData['electricityGridOperatorYear'] = null;
+            configData['electricityGridFeeCent'] = null;
+            gridFeeState.pending = null;
+            gridFeeState.message = null;
+            rerender();
+        }));
+    }
+    const source = el('p', 'electricityHint', 'Quelle: ');
+    const sourceLink = el('a', null, 'Par14a-Database (the78mole), CC BY 4.0');
+    Object.assign(sourceLink, {href: 'https://github.com/the78mole/Par14a-Database', target: '_blank', rel: 'noopener'});
+    source.append(sourceLink, ' - Community-Daten, bitte prüfen.');
+    wrap.appendChild(source);
     return wrap;
 }
 
