@@ -14395,8 +14395,8 @@ def push_pv_forecast_sensor():
         print("[Shyft] PV-Prognose-Sensor: Push nach Home Assistant fehlgeschlagen:", repr(e))
 
 
-# Home-Assistant-Entity-Id fuer den effektiven Strompreis aus der Optimierung (siehe effective_price.py) - costs_opt / X_sum,
-# also gewichtet aus PV-, Batterie- und Netzstrom statt reinem Boersenpreis, z.B. fuer eigene Automationen ("Spuelmaschine in die
+# Home-Assistant-Entity-Id fuer den effektiven Strompreis aus der Optimierung (siehe effective_price.py) - gewichtet aus
+# Netzstrom (p_buy), PV-Strom (entgangene Einspeiseverguetung) und Batteriestrom (Ladepreis inkl. Verlusten) statt reinem Boersenpreis, z.B. fuer eigene Automationen ("Spuelmaschine in die
 # guenstigste Stunde schieben"). Struktur wie sensor.shyft_pv_prognose: State = laufende Stunde, 'forecast' = alle
 # Plan-Stunden ab jetzt.
 EFFECTIVE_PRICE_SENSOR_ENTITY_ID = "sensor.shyft_strompreis"
@@ -14405,7 +14405,8 @@ EFFECTIVE_PRICE_SENSOR_ENTITY_ID = "sensor.shyft_strompreis"
 def push_effective_price_sensor():
     """Veroeffentlicht den effektiven Strompreis je Plan-Stunde des zuletzt gecachten Optimierungslaufs als
     Home-Assistant-Sensor (REST-Push). State = Preis der JETZT laufenden Stunde (EUR/kWh); 'forecast' traegt alle
-    Plan-Stunden ab der laufenden Stunde mit 'price' (effektiv) und 'grid_price' (Netzpreis p_buy). Aufgerufen nach
+    Plan-Stunden ab der laufenden Stunde mit 'price' (effektiv), 'grid_price' (Netzpreis p_buy) und 'battery_price'
+    (Preis einer kWh aus der Batterie). Aufgerufen nach
     jedem frischen Optimierungslauf (_write_dashboard_cache), stuendlich (Cron) und beim Addon-Start. No-op im
     Demomodus (Demo-Preise wuerden echte Automationen steuern) und ohne gecachten Lauf."""
     if is_demo_mode():
@@ -14432,7 +14433,8 @@ def push_effective_price_sensor():
         hour_utc = start_utc + timedelta(hours=i)
         if hour_utc < current_hour_utc:
             continue
-        forecast.append({"datetime": hour_utc.astimezone(tz).isoformat(), "price": h["price"], "grid_price": h["grid_price"]})
+        forecast.append({"datetime": hour_utc.astimezone(tz).isoformat(), "price": h["price"], "grid_price": h["grid_price"],
+                         "battery_price": h["battery_price"]})
     if not forecast:
         return  # Plan liegt komplett in der Vergangenheit - keinen veralteten Wert als aktuell melden
 
@@ -14446,6 +14448,7 @@ def push_effective_price_sensor():
                 "friendly_name": "Strompreis effektiv (shyft-power)",
                 "icon": "mdi:cash-clock",
                 "grid_price": forecast[0]["grid_price"],
+                "battery_price": forecast[0]["battery_price"],
                 "plan_created": start_utc.astimezone(tz).isoformat(),
                 "forecast": forecast,
             },

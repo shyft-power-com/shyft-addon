@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.432
+
+* **Strompreis-Sensor bewertet PV- und Batteriestrom jetzt mit ihren echten Kosten.** Bisher rechnete `sensor.shyft_strompreis` `costs_opt / X_sum`; dadurch wirkten Stunden mit Netzladen der Batterie doppelt so teuer und Stunden mit Batterieentladung kostenlos. Jetzt zählt je Herkunft: Netzstrom zum Netzpreis, PV-Strom zur entgangenen Einspeisevergütung, Batteriestrom zum Ladepreis seines Inhalts (gleitend mitgeführt aus PV- und Netzladung, inklusive Lade- und Entladeverlusten mit dem Wirkungsgrad aus dem Optimierungslauf), BHKW-Strom zu den Gaskosten. Das Laden der Batterie zählt nicht als Verbrauch. Neu im Attribut `forecast`: `battery_price` je Stunde.
+
 ## 0.0.45.431
 
 * **Neuer Sensor `sensor.shyft_strompreis`: effektiver Strompreis aus der Optimierung.** Nicht der Börsenpreis, sondern die tatsächlichen Stromkosten je kWh laut Plan: `costs_opt` geteilt durch den Verbrauch `X_sum` der Stunde. Da PV- und Batteriestrom in `costs_opt` nichts kosten, ist das automatisch der gewichtete Preis aus PV-, Batterie- und Netzstrom; bei (fast) keinem Verbrauch gilt der Netzpreis. Aufbau wie die PV-Prognose: Zustand = Preis der laufenden Stunde in EUR/kWh, Attribut `forecast` = alle Plan-Stunden ab jetzt mit `price` (effektiv) und `grid_price` (Netzpreis). Aktualisiert nach jedem neuen Optimierungslauf, zu jeder vollen Stunde und beim Start. Im Demomodus wird kein Sensor gesetzt. Gedacht für eigene Automationen, z. B. die Spülmaschine in die günstigste Stunde schieben.
