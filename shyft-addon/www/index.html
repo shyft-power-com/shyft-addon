@@ -976,6 +976,40 @@
             color: var(--color-text-secondary);
             font-size: 0.9em;
         }
+        .gridOperatorSearch {
+            width: 100%;
+            box-sizing: border-box;
+        }
+        .gridOperatorResults {
+            max-height: 240px;
+            overflow-y: auto;
+            border: 1px solid var(--color-input-border);
+            border-radius: 8px;
+            margin-top: 4px;
+        }
+        .gridOperatorResult {
+            display: block;
+            width: 100%;
+            text-align: left;
+            padding: 8px 12px;
+            border: 0;
+            background: var(--color-input-bg);
+            color: var(--color-text);
+            cursor: pointer;
+        }
+        .gridOperatorResult:hover {
+            background: var(--color-bg-card);
+        }
+        .gridFeeYearPrompt,
+        .gridFeeResult {
+            border: 1px solid var(--color-warning);
+            border-radius: 8px;
+            padding: 12px;
+            margin: 8px 0;
+        }
+        .gridFeeResult {
+            border-color: var(--color-accent);
+        }
         .htWindowAddButton {
             background: var(--color-accent);
             color: var(--color-accent-contrast);

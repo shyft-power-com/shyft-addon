@@ -12,6 +12,7 @@ import ev_tiers
 import energy_archive
 import base_load
 import fossil_comparison
+import grid_fees
 import quarter_plan
 
 import os
@@ -1562,6 +1563,29 @@ def _pick_preview_slot(blocks, current_slot_utc):
         if block[0][0] > current_slot_utc:
             return block[0]
     return blocks[-1][-1]
+
+
+def _grid_fee_year():
+    return datetime.now(get_ha_timezone()).year
+
+
+@app.route("/electricity/grid-operators", methods=["GET"])
+def electricity_grid_operators():
+    "Netzbetreiber mit Modul-3-Daten fuer das laufende Jahr (siehe grid_fees)."
+    year = _grid_fee_year()
+    try:
+        return jsonify({"ok": True, "year": year, "operators": grid_fees.operators(year)})
+    except grid_fees.Failed as error:
+        return jsonify({"ok": False, "error": str(error)})
+
+
+@app.route("/electricity/grid-operators/<operator_id>", methods=["GET"])
+def electricity_grid_operator_fees(operator_id):
+    "Netzentgelte und Zeitfenster eines Netzbetreibers. Speichert nichts - das Frontend uebernimmt die Werte."
+    try:
+        return jsonify({"ok": True, **grid_fees.fees_for(operator_id, _grid_fee_year())})
+    except grid_fees.Failed as error:
+        return jsonify({"ok": False, "error": str(error)})
 
 
 @app.route("/electricity/variable-tariff-preview", methods=["POST"])
@@ -3763,6 +3787,7 @@ def refresh_input_csv_health_if_problem_active():
 @app.route("/system-health", methods=["GET"])
 def readSystemHealth():
     "Aktuelle Liste laufender, nutzer-relevanter Probleme fuer die Statuskarte oben auf der Konfigurationsseite (siehe problem_registry und renderSystemHealth im Frontend)."
+    grid_fees.refresh_problem(_read_current_config(), _grid_fee_year())
     problems = problem_registry.active_problems()
     visible = problems[:problem_registry.MAX_VISIBLE_PROBLEMS]
     return jsonify({

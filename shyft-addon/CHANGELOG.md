@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.433
+
+* **Modul 3: Netzbetreiber wählen, Werte werden automatisch eingetragen.** Im Stromtarif "Dynamischer Tarif + variable Netzentgelte" füllt die Auswahl Netzentgelte (inkl. MwSt.), Zeitfenster und Quartale aus der Par14a-Database aus. Dazu trägst du einmal die übrigen Preisbestandteile (Steuer, Umlagen, Marge) ein. Ab dem Jahreswechsel fordert dich das Add-on auf, die Werte zu aktualisieren oder zu bestätigen.
+
 ## 0.0.45.432
 
 * **Strompreis-Sensor bewertet PV- und Batteriestrom jetzt mit ihren echten Kosten.** Bisher rechnete `sensor.shyft_strompreis` `costs_opt / X_sum`; dadurch wirkten Stunden mit Netzladen der Batterie doppelt so teuer und Stunden mit Batterieentladung kostenlos. Jetzt zählt je Herkunft: Netzstrom zum Netzpreis, PV-Strom zur entgangenen Einspeisevergütung, Batteriestrom zum Ladepreis seines Inhalts (gleitend mitgeführt aus PV- und Netzladung, inklusive Lade- und Entladeverlusten mit dem Wirkungsgrad aus dem Optimierungslauf), BHKW-Strom zu den Gaskosten. Das Laden der Batterie zählt nicht als Verbrauch. Neu im Attribut `forecast`: `battery_price` je Stunde.
