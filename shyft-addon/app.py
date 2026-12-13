@@ -14395,8 +14395,8 @@ def push_pv_forecast_sensor():
         print("[Shyft] PV-Prognose-Sensor: Push nach Home Assistant fehlgeschlagen:", repr(e))
 
 
-# Home-Assistant-Entity-Id fuer den effektiven Strompreis aus der Optimierung (siehe effective_price.py) - gewichtet aus
-# PV-, Batterie-, BHKW- und Netzstrom statt reinem Boersenpreis, z.B. fuer eigene Automationen ("Spuelmaschine in die
+# Home-Assistant-Entity-Id fuer den effektiven Strompreis aus der Optimierung (siehe effective_price.py) - costs_opt / X_sum,
+# also gewichtet aus PV-, Batterie- und Netzstrom statt reinem Boersenpreis, z.B. fuer eigene Automationen ("Spuelmaschine in die
 # guenstigste Stunde schieben"). Struktur wie sensor.shyft_pv_prognose: State = laufende Stunde, 'forecast' = alle
 # Plan-Stunden ab jetzt.
 EFFECTIVE_PRICE_SENSOR_ENTITY_ID = "sensor.shyft_strompreis"
