@@ -12,6 +12,7 @@
             --color-text-secondary: #5b6b8c;
             --color-accent: #2ecc71;
             --color-accent-contrast: #ffffff;
+            --color-link: #157f43;
             --color-border: #e0e6e4;
             --color-input-bg: #ffffff;
             --color-input-border: #d5dbd9;
@@ -34,6 +35,7 @@
                 --color-text: #eef2f7;
                 --color-text-secondary: #93a0bc;
                 --color-accent-contrast: #06110b;
+                --color-link: #2ecc71;
                 --color-border: #223154;
                 --color-input-bg: #0f1830;
                 --color-input-border: #2a3a5c;
@@ -42,6 +44,11 @@
                 --color-tooltip-bg: #1c2b4d;
                 --color-tooltip-text: #eef2f7;
             }
+        }
+
+        /* Links ohne eigene Regel: Markenfarbe statt Browser-Blau (auf dunklem Grund kaum lesbar) */
+        a {
+            color: var(--color-link);
         }
 
         html {
