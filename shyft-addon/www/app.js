@@ -1095,6 +1095,9 @@ async function saveConfigurationNow() {
         "electricityNetzentgeltNtCent": configData["electricityNetzentgeltNtCent"] ?? null,
         "electricityNetzentgeltStandardCent": configData["electricityNetzentgeltStandardCent"] ?? null,
         "electricityNetzentgeltWindows": configData["electricityNetzentgeltWindows"] ?? [],
+        "electricityModul3HtCent": configData["electricityModul3HtCent"] ?? null,
+        "electricityModul3NtCent": configData["electricityModul3NtCent"] ?? null,
+        "electricityModul3StandardCent": configData["electricityModul3StandardCent"] ?? null,
         "electricityNetzentgeltQuarters": configData["electricityNetzentgeltQuarters"] ?? [],
         "electricityGridOperatorId": configData["electricityGridOperatorId"] ?? '',
         "electricityGridOperatorName": configData["electricityGridOperatorName"] ?? '',
@@ -2689,6 +2692,7 @@ function isElectricityConfigComplete() {
     const mode = configData['electricityTariffMode'] || 'fixed';
     let tariffOk = false;
     if (mode === 'fixed') tariffOk = has('electricityFixedCent');
+    else if (mode === 'fixed_variable') tariffOk = has('electricityFixedCent') && has('electricityModul3HtCent') && has('electricityModul3NtCent') && has('electricityModul3StandardCent');
     else if (mode === 'ht_nt') tariffOk = has('electricityHtCent') && has('electricityNtCent');
     else if (mode === 'dynamic') tariffOk = has('electricityDynamicSurchargeCent');
     else if (mode === 'dynamic_variable') tariffOk = has('electricityNetzentgeltHtCent') && has('electricityNetzentgeltNtCent') && has('electricityNetzentgeltStandardCent');
@@ -2807,11 +2811,13 @@ function buildElectricityTariffControl() {
 
     wrap.appendChild(buildSegmentedControl([
         ['fixed', 'Fixer Tarif'],
+        ['fixed_variable', 'Fixer Tarif + variable Netzentgelte (Modul 3)'],
         ['ht_nt', 'Hoch-/Niedertarif'],
         ['dynamic', 'Dynamischer Tarif + fixe Netzentgelte'],
         ['dynamic_variable', 'Dynamischer Tarif + variable Netzentgelte (Modul 3)'],
     ], mode, (val) => {
         configData['electricityTariffMode'] = val;
+        gridFeeState.message = null;
         renderPanels(val);
         autoSave();
     }));
@@ -2841,6 +2847,8 @@ function buildElectricityTariffControl() {
             panels.appendChild(centField('Kosten (brutto)',
                 'Dein fester Arbeitspreis pro Kilowattstunde.',
                 'electricity_fixed_cent', 'electricityFixedCent', 'z.B. 30'));
+        } else if (m === 'fixed_variable') {
+            renderFixedVariablePanel();
         } else if (m === 'ht_nt') {
             const note = document.createElement('p');
             note.className = 'electricityHint';
@@ -2901,6 +2909,53 @@ function buildElectricityTariffControl() {
             preview.refresh();
         }
     }
+    // Fester Preis + Modul 3: der Arbeitspreis gilt im Standardtarif, in den HT-/NT-Fenstern kommt die
+    // Differenz der Netzentgelte dazu (siehe compute_price_buy_quarters, Modus 'fixed_variable').
+    function renderFixedVariablePanel() {
+        const rerender = () => { renderPanels('fixed_variable'); autoSave(); };
+        // Netzbetreiber schon im dynamischen Modul-3-Tarif gewaehlt: dessen Netzentgelte uebernehmen
+        if (gridFeeState.pending) applyGridFees(gridFeeState.pending);
+        const fees = configData['electricityGridFeeCent'];
+        if (fees && Object.values(MODUL3_FEE_KEYS).every(key => configData[key] === undefined || configData[key] === null)) {
+            setModul3Fees(fees);
+        }
+        const note = document.createElement('p');
+        note.className = 'electricityHint';
+        note.textContent = 'Dein fester Preis gilt im Standardtarif. In den Niedertarif-Zeitfenstern wird er um das reduzierte Netzentgelt gesenkt, in den Hochtarif-Zeitfenstern um das höhere Netzentgelt erhöht (§14a, Modul 3).';
+        panels.appendChild(note);
+        const fixedField = centField('Kosten (brutto)',
+            'Dein fester Arbeitspreis pro Kilowattstunde, inklusive Netzentgelt im Standardtarif.',
+            'electricity_fixed_cent', 'electricityFixedCent', 'z.B. 30');
+        panels.appendChild(fixedField);
+        panels.appendChild(buildGridOperatorPanel(rerender, {withOther: false}));
+        panels.appendChild(buildHtWindowEditor('electricityNetzentgeltWindows',
+            'Noch keine Zeitfenster - ohne Fenster gilt durchgehend dein fester Preis.',
+            {withTariff: true}));
+        panels.appendChild(buildNetzentgeltQuarterField());
+        const feeField = (label, id, configKey, placeholder) => buildConfigNumberField({
+            label, id, configKey, placeholder, step: '0.01', min: '0', unit: 'ct/kWh', required: true,
+            tooltip: 'Nur das Netzentgelt dieser Tarifstufe (brutto), ohne Steuern, Umlagen und Energiepreis. Es steht im Preisblatt deines Netzbetreibers.',
+        });
+        const feeFields = {
+            nt: feeField('Netzentgelt Niedertarif (brutto)', 'electricity_modul3_nt_cent', MODUL3_FEE_KEYS.nt, 'z.B. 1'),
+            st: feeField('Netzentgelt Standardtarif (brutto)', 'electricity_modul3_standard_cent', MODUL3_FEE_KEYS.st, 'z.B. 10'),
+            ht: feeField('Netzentgelt Hochtarif (brutto)', 'electricity_modul3_ht_cent', MODUL3_FEE_KEYS.ht, 'z.B. 16'),
+        };
+        panels.append(feeFields.nt, feeFields.st, feeFields.ht);
+        const result = document.createElement('p');
+        result.className = 'electricityHint';
+        panels.appendChild(result);
+        const inputs = [fixedField, feeFields.nt, feeFields.st, feeFields.ht].map(f => f.querySelector('input'));
+        const update = () => {
+            const [fixed, nt, st, ht] = inputs.map(input => parseFloat(input.value));
+            const fmt = (n) => n.toLocaleString('de-DE', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+            result.textContent = [fixed, nt, st, ht].some(isNaN) ? ''
+                : `Dein Preis: Niedertarif ${fmt(fixed + nt - st)} · Standardtarif ${fmt(fixed)} · Hochtarif ${fmt(fixed + ht - st)} ct/kWh`;
+        };
+        inputs.forEach(input => input.addEventListener('input', update));
+        update();
+    }
+
     renderPanels(mode);
     return wrap;
 }
@@ -3289,6 +3344,18 @@ const GRID_FEE_TARIFF_KEYS = {
     ht: 'electricityNetzentgeltHtCent', st: 'electricityNetzentgeltStandardCent', nt: 'electricityNetzentgeltNtCent',
 };
 
+// Modus 'fixed_variable': die reinen Netzentgelte je Tarifstufe, ohne uebrige Preisbestandteile
+const MODUL3_FEE_KEYS = {
+    ht: 'electricityModul3HtCent', st: 'electricityModul3StandardCent', nt: 'electricityModul3NtCent',
+};
+
+function setModul3Fees(fees) {
+    for (const [tariff, key] of Object.entries(MODUL3_FEE_KEYS)) {
+        configData[key] = fees[tariff];
+        markConfigFieldTouched(key);
+    }
+}
+
 function setGridFeeTotals() {
     const fees = configData['electricityGridFeeCent'];
     const other = configData['electricityNetzentgeltOtherCent'];
@@ -3302,19 +3369,24 @@ function setGridFeeTotals() {
 
 function applyGridFees(data) {
     const fmt = (v) => (v === null || v === undefined || v === '') ? '–' : Number(v).toLocaleString('de-DE', {minimumFractionDigits: 2});
-    const before = Object.fromEntries(Object.entries(GRID_FEE_TARIFF_KEYS).map(([t, key]) => [t, configData[key]]));
+    const fixedMode = configData['electricityTariffMode'] === 'fixed_variable';
+    const keys = fixedMode ? MODUL3_FEE_KEYS : GRID_FEE_TARIFF_KEYS;
+    const before = Object.fromEntries(Object.entries(keys).map(([t, key]) => [t, configData[key]]));
     configData['electricityGridOperatorId'] = data.operator.id;
     configData['electricityGridOperatorName'] = data.operator.name;
     configData['electricityGridOperatorYear'] = data.operator.year;
     configData['electricityGridFeeCent'] = data.fees;
     configData['electricityNetzentgeltWindows'] = data.windows;
     configData['electricityNetzentgeltQuarters'] = data.quarters;
+    setModul3Fees(data.fees);
     setGridFeeTotals();
     gridFeeState.pending = null;
     const times = (tariff) => data.windows.filter(w => w.weekday === 0 && w.tariff === tariff)
         .map(w => `${htClockText(w.from, w.fromMinute || 0)}-${htClockText(w.to, w.toMinute || 0)}`).join(', ') || '–';
-    const line = (label, tariff) => `${label}: ${fmt(data.fees[tariff])} Netzentgelt + ${fmt(configData['electricityNetzentgeltOtherCent'])} übrige = `
-        + `${fmt(configData[GRID_FEE_TARIFF_KEYS[tariff]])} ct/kWh (vorher ${fmt(before[tariff])})`;
+    const line = (label, tariff) => fixedMode
+        ? `${label}: ${fmt(data.fees[tariff])} ct/kWh Netzentgelt (vorher ${fmt(before[tariff])})`
+        : `${label}: ${fmt(data.fees[tariff])} Netzentgelt + ${fmt(configData['electricityNetzentgeltOtherCent'])} übrige = `
+            + `${fmt(configData[keys[tariff]])} ct/kWh (vorher ${fmt(before[tariff])})`;
     gridFeeState.message = {
         title: `Werte ${data.operator.year} von ${data.operator.name} übernommen. Bitte prüfen:`,
         lines: [line('Niedertarif', 'nt'), line('Standardtarif', 'st'), line('Hochtarif', 'ht'),
@@ -3325,7 +3397,7 @@ function applyGridFees(data) {
     };
 }
 
-function buildGridOperatorPanel(rerender) {
+function buildGridOperatorPanel(rerender, {withOther = true} = {}) {
     const wrap = document.createElement('div');
     const el = (tag, className, text) => {
         const node = document.createElement(tag);
@@ -3357,7 +3429,7 @@ function buildGridOperatorPanel(rerender) {
             say(data.error);
             return;
         }
-        if (hasOther()) {
+        if (!withOther || hasOther()) {
             applyGridFees(data);
         } else {
             gridFeeState.pending = data;
@@ -3373,7 +3445,7 @@ function buildGridOperatorPanel(rerender) {
     if (operatorId && savedYear < year) {
         const ask = el('div', 'gridFeeYearPrompt');
         ask.appendChild(el('strong', null, `Neues Jahr: Netzentgelte für ${year} bestätigen`));
-        ask.appendChild(el('p', 'electricityHint', `Deine Werte stammen aus ${savedYear}. Rufe die neuen Werte ab oder bestätige die bisherigen. Prüfe auch die übrigen Preisbestandteile, Umlagen und Steuern können sich ebenfalls ändern.`));
+        ask.appendChild(el('p', 'electricityHint', `Deine Werte stammen aus ${savedYear}. Rufe die neuen Werte ab oder bestätige die bisherigen. ${withOther ? 'Prüfe auch die übrigen Preisbestandteile, Umlagen und Steuern können sich ebenfalls ändern.' : 'Prüfe auch deinen festen Preis.'}`));
         ask.append(
             button(`Werte ${year} abrufen und übernehmen`, () => fetchFees(operatorId)),
             button('Bisherige Werte bestätigen', () => {
@@ -3444,7 +3516,7 @@ function buildGridOperatorPanel(rerender) {
         else if (!setGridFeeTotals()) return;
         rerender();
     });
-    wrap.appendChild(otherField);
+    if (withOther) wrap.appendChild(otherField);
 
     if (gridFeeState.pending) {
         wrap.appendChild(el('p', 'electricityHint', 'Trag jetzt noch die übrigen Preisbestandteile ein, dann werden die Werte übernommen.'));

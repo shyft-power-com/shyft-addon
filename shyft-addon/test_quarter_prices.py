@@ -109,3 +109,16 @@ def test_sell_quarters_direct_marketing(spot):
 def test_sell_quarters_fixed_and_none():
     assert app._price_sell_quarters({"electricitySellMode": "none"}, BASE, 1) == [0.0] * 4
     assert app._price_sell_quarters({"electricitySellCent": 8}, BASE, 1) == [0.08] * 4
+
+
+def test_fixed_variable_shifts_fixed_price_by_grid_fee_difference():
+    config = {"electricityTariffMode": "fixed_variable", "electricityFixedCent": 30, "electricityModul3HtCent": 16,
+              "electricityModul3StandardCent": 10, "electricityModul3NtCent": 1, "electricityNetzentgeltQuarters": [1, 2, 3, 4],
+              "electricityNetzentgeltWindows": [{"weekday": d, "from": 0, "to": 24, "tariff": "ht"} for d in range(7)]}
+    assert app.compute_price_buy_quarters(config, BASE, 1) == [0.36] * 4
+    config["electricityNetzentgeltWindows"] = [{"weekday": d, "from": 0, "to": 24, "tariff": "nt"} for d in range(7)]
+    assert app.compute_price_buy_quarters(config, BASE, 1) == [0.21] * 4
+    config["electricityNetzentgeltQuarters"] = []
+    assert app.compute_price_buy_quarters(config, BASE, 1) == [0.30] * 4
+    del config["electricityModul3NtCent"]
+    assert app.compute_price_buy_quarters(config, BASE, 1) is None

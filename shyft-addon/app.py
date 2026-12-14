@@ -907,6 +907,9 @@ _last_site_data_submit = {"at": None}
 #   - "fixed":            ein fester Arbeitspreis (electricityFixedCent) fuer jede Stunde
 #   - "ht_nt":            Hoch-/Niedertarif - electricityHtCent in den electricityHtWindows-
 #                         Zeitfenstern (Wochentag + Stundenfenster, LOKALE Zeit), sonst electricityNtCent
+#   - "fixed_variable":   Fester Preis + Modul 3 - electricityFixedCent gilt im Standardtarif, in den HT-/NT-Zeitfenstern
+#                         (wie bei "dynamic_variable") kommt die Differenz der Netzentgelte dazu:
+#                         electricityModul3HtCent bzw. ...NtCent minus electricityModul3StandardCent
 #   - "dynamic":          EPEX-Day-Ahead-Boersenpreis (Energy-Charts-API, brutto) + fester Aufschlag
 #                         (electricityDynamicSurchargeCent) - deckt Netzentgelt/Abgaben/Steuer/Marge
 #                         zusammen als ein Wert ab ("Dynamischer Tarif + fixe Netzentgelte")
@@ -1363,6 +1366,18 @@ def compute_price_buy_quarters(config, base_time_utc, hours):
         tz = get_ha_timezone()
         return [ht if _hour_in_ht_windows(q.astimezone(tz), windows) else nt for q in quarter_starts]
 
+    if mode == "fixed_variable":
+        fixed = _cent("electricityFixedCent")
+        ht, nt = _cent("electricityModul3HtCent"), _cent("electricityModul3NtCent")
+        standard = _cent("electricityModul3StandardCent")
+        if None in (fixed, ht, nt, standard):
+            return None
+        windows = config.get("electricityNetzentgeltWindows") or []
+        quarters = set(config.get("electricityNetzentgeltQuarters") or [])
+        tz = get_ha_timezone()
+        prices = {"ht": round(fixed + ht - standard, 5), "nt": round(fixed + nt - standard, 5)}
+        return [prices.get(_netzentgelt_tariff_for_hour(q.astimezone(tz), windows, quarters), fixed) for q in quarter_starts]
+
     if mode == "dynamic":
         surcharge = _cent("electricityDynamicSurchargeCent")
         if surcharge is None:
@@ -1690,6 +1705,8 @@ def describe_missing_buy_price(config):
         return f"Der Strompreis fehlt: beim Tarif „Fester Preis“ ist kein Arbeitspreis eingetragen. Trage ihn {where} ein."
     if mode == "ht_nt":
         return f"Der Strompreis fehlt: beim Tarif „Hoch-/Niedertarif“ fehlt der Hoch- oder der Niedertarif-Preis. Trage beide {where} ein."
+    if mode == "fixed_variable":
+        return f"Der Strompreis fehlt: beim Tarif „Fixer Tarif + variable Netzentgelte“ fehlt der Arbeitspreis oder eines der Netzentgelte (HT, NT oder Standard). Trage sie {where} ein."
     if mode == "dynamic":
         if config.get("electricityDynamicSurchargeCent") in (None, ""):
             return f"Der Strompreis fehlt: beim dynamischen Tarif ist kein Aufschlag eingetragen. Trage ihn {where} ein."

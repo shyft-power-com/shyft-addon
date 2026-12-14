@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.434
+
+* **Neuer Stromtarif "Fixer Tarif + variable Netzentgelte (Modul 3)".** Dein fester Preis gilt im Standardtarif; in den Niedertarif-Zeitfenstern sinkt er um die Differenz zum reduzierten Netzentgelt, in den Hochtarif-Zeitfenstern steigt er um die Differenz zum höheren. Netzentgelte, Zeitfenster und Quartale füllt die Netzbetreiber-Auswahl aus, von Hand geht es auch.
+
 ## 0.0.45.433
 
 * **Modul 3: Netzbetreiber wählen, Werte werden automatisch eingetragen.** Im Stromtarif "Dynamischer Tarif + variable Netzentgelte" füllt die Auswahl Netzentgelte (inkl. MwSt.), Zeitfenster und Quartale aus der Par14a-Database aus. Dazu trägst du einmal die übrigen Preisbestandteile (Steuer, Umlagen, Marge) ein. Ab dem Jahreswechsel fordert dich das Add-on auf, die Werte zu aktualisieren oder zu bestätigen.

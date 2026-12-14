@@ -152,7 +152,7 @@ def fees_for(operator_id, year):
 def outdated(config, year):
     """Stammen die uebernommenen Netzentgelte aus einem frueheren Jahr?"""
     saved = config.get("electricityGridOperatorYear")
-    return bool(config.get("electricityTariffMode") == "dynamic_variable"
+    return bool(config.get("electricityTariffMode") in ("fixed_variable", "dynamic_variable")
                 and config.get("electricityGridOperatorId") and isinstance(saved, int) and saved < year)
 
 
