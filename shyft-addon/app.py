@@ -1,16 +1,18 @@
 from sync_service import SyncService, convert_to_expected_unit, compute_wallbox_max_kw, is_demo_sensor, get_demo_value, feed_in_limit_kw, heating_rod_active, heating_rod_power_kw, dhw_max_temp_c, mapped_entity_id, resolve_dhw_activated, static_sensor_state, static_sensor_number, is_static_number_value, STATIC_NUMBER_SENSOR_KEYS, STATIC_SENSOR_ON, STATIC_SENSOR_OFF
 from homeassistant_adapter import HomeAssistantAdapter, EntityState
-from shyft_adapter import ShyftAdapter
+from shyft_adapter import ShyftAdapter, is_network_error
 from constants import DEV_ACCESS_KEY_PREFIX
 from live_entity_watcher import LiveEntityWatcher
 import problem_registry
 import assistant
 import pv_forecast
+import effective_price
 import base_case
 import ev_tiers
 import energy_archive
 import base_load
 import fossil_comparison
+import grid_fees
 import quarter_plan
 
 import os
@@ -905,6 +907,9 @@ _last_site_data_submit = {"at": None}
 #   - "fixed":            ein fester Arbeitspreis (electricityFixedCent) fuer jede Stunde
 #   - "ht_nt":            Hoch-/Niedertarif - electricityHtCent in den electricityHtWindows-
 #                         Zeitfenstern (Wochentag + Stundenfenster, LOKALE Zeit), sonst electricityNtCent
+#   - "fixed_variable":   Fester Preis + Modul 3 - electricityFixedCent gilt im Standardtarif, in den HT-/NT-Zeitfenstern
+#                         (wie bei "dynamic_variable") kommt die Differenz der Netzentgelte dazu:
+#                         electricityModul3HtCent bzw. ...NtCent minus electricityModul3StandardCent
 #   - "dynamic":          EPEX-Day-Ahead-Boersenpreis (Energy-Charts-API, brutto) + fester Aufschlag
 #                         (electricityDynamicSurchargeCent) - deckt Netzentgelt/Abgaben/Steuer/Marge
 #                         zusammen als ein Wert ab ("Dynamischer Tarif + fixe Netzentgelte")
@@ -1361,6 +1366,18 @@ def compute_price_buy_quarters(config, base_time_utc, hours):
         tz = get_ha_timezone()
         return [ht if _hour_in_ht_windows(q.astimezone(tz), windows) else nt for q in quarter_starts]
 
+    if mode == "fixed_variable":
+        fixed = _cent("electricityFixedCent")
+        ht, nt = _cent("electricityModul3HtCent"), _cent("electricityModul3NtCent")
+        standard = _cent("electricityModul3StandardCent")
+        if None in (fixed, ht, nt, standard):
+            return None
+        windows = config.get("electricityNetzentgeltWindows") or []
+        quarters = set(config.get("electricityNetzentgeltQuarters") or [])
+        tz = get_ha_timezone()
+        prices = {"ht": round(fixed + ht - standard, 5), "nt": round(fixed + nt - standard, 5)}
+        return [prices.get(_netzentgelt_tariff_for_hour(q.astimezone(tz), windows, quarters), fixed) for q in quarter_starts]
+
     if mode == "dynamic":
         surcharge = _cent("electricityDynamicSurchargeCent")
         if surcharge is None:
@@ -1563,6 +1580,29 @@ def _pick_preview_slot(blocks, current_slot_utc):
     return blocks[-1][-1]
 
 
+def _grid_fee_year():
+    return datetime.now(get_ha_timezone()).year
+
+
+@app.route("/electricity/grid-operators", methods=["GET"])
+def electricity_grid_operators():
+    "Netzbetreiber mit Modul-3-Daten fuer das laufende Jahr (siehe grid_fees)."
+    year = _grid_fee_year()
+    try:
+        return jsonify({"ok": True, "year": year, "operators": grid_fees.operators(year)})
+    except grid_fees.Failed as error:
+        return jsonify({"ok": False, "error": str(error)})
+
+
+@app.route("/electricity/grid-operators/<operator_id>", methods=["GET"])
+def electricity_grid_operator_fees(operator_id):
+    "Netzentgelte und Zeitfenster eines Netzbetreibers. Speichert nichts - das Frontend uebernimmt die Werte."
+    try:
+        return jsonify({"ok": True, **grid_fees.fees_for(operator_id, _grid_fee_year())})
+    except grid_fees.Failed as error:
+        return jsonify({"ok": False, "error": str(error)})
+
+
 @app.route("/electricity/variable-tariff-preview", methods=["POST"])
 def electricity_variable_tariff_preview():
     """Pruefzeile je Tarifstufe im Modus "Dynamischer Tarif + variable Netzentgelte" (Modul 3): zeigt fuer
@@ -1665,6 +1705,8 @@ def describe_missing_buy_price(config):
         return f"Der Strompreis fehlt: beim Tarif „Fester Preis“ ist kein Arbeitspreis eingetragen. Trage ihn {where} ein."
     if mode == "ht_nt":
         return f"Der Strompreis fehlt: beim Tarif „Hoch-/Niedertarif“ fehlt der Hoch- oder der Niedertarif-Preis. Trage beide {where} ein."
+    if mode == "fixed_variable":
+        return f"Der Strompreis fehlt: beim Tarif „Fixer Tarif + variable Netzentgelte“ fehlt der Arbeitspreis oder eines der Netzentgelte (HT, NT oder Standard). Trage sie {where} ein."
     if mode == "dynamic":
         if config.get("electricityDynamicSurchargeCent") in (None, ""):
             return f"Der Strompreis fehlt: beim dynamischen Tarif ist kein Aufschlag eingetragen. Trage ihn {where} ein."
@@ -1834,11 +1876,14 @@ def sync_site_data(optimizer_period_override=None, _wait_attempt=1):
         print("[Shyft] update_site_addon abgelehnt (HTTP 401): shyft_access_key ungueltig oder abgelaufen.")
         problem_registry.register(ACCESS_KEY_PROBLEM_ID, ACCESS_KEY_PROBLEM_MESSAGE)
         return result
+    if _handle_optimizer_send_failure(result, optimizer_period, _wait_attempt):
+        return result  # Senden gescheitert: es laeuft keine Optimierung, also nicht 10 Minuten auf ein Ergebnis warten
     if external_status is not None and external_status < 300:
         problem_registry.clear(ADDON_VERSION_PROBLEM_ID)
         problem_registry.clear(ACCESS_KEY_PROBLEM_ID)
     _last_site_data_submit["at"] = submitted_at
     _record_price_horizon_used(config)
+    _optimizer_diag["poll_network_only"] = None
     try:
         schedule_optimizer_result_wait(submitted_at, optimizer_period, attempt=_wait_attempt)
     except Exception as e:
@@ -3759,6 +3804,7 @@ def refresh_input_csv_health_if_problem_active():
 @app.route("/system-health", methods=["GET"])
 def readSystemHealth():
     "Aktuelle Liste laufender, nutzer-relevanter Probleme fuer die Statuskarte oben auf der Konfigurationsseite (siehe problem_registry und renderSystemHealth im Frontend)."
+    grid_fees.refresh_problem(_read_current_config(), _grid_fee_year())
     problems = problem_registry.active_problems()
     visible = problems[:problem_registry.MAX_VISIBLE_PROBLEMS]
     return jsonify({
@@ -14204,6 +14250,10 @@ def _write_dashboard_cache(input_csv, output_csv, creation_date_ms, optimizer_ru
     recompute_actions_from_optimizer_run(input_csv, output_csv, creation_date_ms, optimizer_run_id, base)
     _record_energy_archive_plan_contribution(input_csv, output_csv, creation_date_ms, base)
     _record_household_savings_snapshot()
+    try:
+        push_effective_price_sensor()
+    except Exception as e:
+        print("[Shyft] Strompreis-Sensor: Push nach neuem Optimierungslauf fehlgeschlagen:", repr(e))
 
 
 # Kaltstart-Fallback fuer _fetch_newest_optimizer_run, wenn noch gar kein Lauf gecacht ist - danach
@@ -14387,6 +14437,68 @@ def push_pv_forecast_sensor():
         print("[Shyft] PV-Prognose-Sensor: Push nach Home Assistant fehlgeschlagen:", repr(e))
 
 
+# Home-Assistant-Entity-Id fuer den effektiven Strompreis aus der Optimierung (siehe effective_price.py) - gewichtet aus
+# Netzstrom (p_buy), PV-Strom (entgangene Einspeiseverguetung) und Batteriestrom (Ladepreis inkl. Verlusten) statt reinem Boersenpreis, z.B. fuer eigene Automationen ("Spuelmaschine in die
+# guenstigste Stunde schieben"). Struktur wie sensor.shyft_pv_prognose: State = laufende Stunde, 'forecast' = alle
+# Plan-Stunden ab jetzt.
+EFFECTIVE_PRICE_SENSOR_ENTITY_ID = "sensor.shyft_strompreis"
+
+
+def push_effective_price_sensor():
+    """Veroeffentlicht den effektiven Strompreis je Plan-Stunde des zuletzt gecachten Optimierungslaufs als
+    Home-Assistant-Sensor (REST-Push). State = Preis der JETZT laufenden Stunde (EUR/kWh); 'forecast' traegt alle
+    Plan-Stunden ab der laufenden Stunde mit 'price' (effektiv), 'grid_price' (Netzpreis p_buy) und 'battery_price'
+    (Preis einer kWh aus der Batterie). Aufgerufen nach
+    jedem frischen Optimierungslauf (_write_dashboard_cache), stuendlich (Cron) und beim Addon-Start. No-op im
+    Demomodus (Demo-Preise wuerden echte Automationen steuern) und ohne gecachten Lauf."""
+    if is_demo_mode():
+        return
+    try:
+        with open(DASHBOARD_CACHE_PATH, "r") as f:
+            cache = json.load(f)
+    except Exception:
+        return
+    creation_date_ms = cache.get("creation_date")
+    if creation_date_ms is None:
+        return
+    try:
+        hours = effective_price.compute_hourly_prices(cache.get("input_csv"), cache.get("output_csv"))
+    except Exception as e:
+        print("[Shyft] Strompreis-Sensor: Berechnung fehlgeschlagen:", repr(e))
+        return
+
+    tz = get_ha_timezone()
+    start_utc = datetime.fromtimestamp(creation_date_ms / 1000, tz=timezone.utc).replace(minute=0, second=0, microsecond=0)
+    current_hour_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    forecast = []
+    for i, h in enumerate(hours):
+        hour_utc = start_utc + timedelta(hours=i)
+        if hour_utc < current_hour_utc:
+            continue
+        forecast.append({"datetime": hour_utc.astimezone(tz).isoformat(), "price": h["price"], "grid_price": h["grid_price"],
+                         "battery_price": h["battery_price"]})
+    if not forecast:
+        return  # Plan liegt komplett in der Vergangenheit - keinen veralteten Wert als aktuell melden
+
+    try:
+        homeassistant_adapter.set_entity_state(
+            EFFECTIVE_PRICE_SENSOR_ENTITY_ID,
+            forecast[0]["price"],
+            attributes={
+                "unit_of_measurement": "EUR/kWh",
+                "state_class": "measurement",
+                "friendly_name": "Strompreis effektiv (shyft-power)",
+                "icon": "mdi:cash-clock",
+                "grid_price": forecast[0]["grid_price"],
+                "battery_price": forecast[0]["battery_price"],
+                "plan_created": start_utc.astimezone(tz).isoformat(),
+                "forecast": forecast,
+            },
+        )
+    except Exception as e:
+        print("[Shyft] Strompreis-Sensor: Push nach Home Assistant fehlgeschlagen:", repr(e))
+
+
 def _pv_power_history_pairs(pv_entity_id, days):
     "Liste (aware_datetime, kW) der PV-Leistungs-Historie der letzten `days` Tage, in die von pv_forecast erwartete Einheit (kW) konvertiert. kW=None fuer nicht-numerische Zustaende (unavailable ...) - beendet in pv_forecast._hourly_measured_kw die Gueltigkeit des vorherigen Messwerts, statt ihn ueber den Ausfall hinweg weiterzuzaehlen."
     end = datetime.now(timezone.utc)
@@ -14561,7 +14673,7 @@ def _check_optimizer_result(submitted_at, optimizer_period, attempt, is_last, si
         result = shyft_adapter.get_input_output_csv(user_id, since=submitted_at)
     except Exception as e:
         print("[Shyft] Nachfrage nach Optimierungsergebnis fehlgeschlagen:", repr(e))
-        _record_optimizer_poll_diag(f"Fehler: {type(e).__name__}: {e}")
+        _record_optimizer_poll_diag(f"Fehler: {type(e).__name__}: {e}", network=is_network_error(e))
         if is_last:
             _handle_optimizer_wait_exhausted(submitted_at, optimizer_period, attempt)
         return
@@ -14571,7 +14683,7 @@ def _check_optimizer_result(submitted_at, optimizer_period, attempt, is_last, si
     if not optimizer_run:
         # get_input_output_csv wirft nicht, sondern liefert bei Fehlern {"status": "error", "message": ...} - das ist hier sonst nicht von "noch nichts da" zu unterscheiden
         if (result or {}).get("status") == "error":
-            _record_optimizer_poll_diag(f"Fehler: {(result or {}).get('message')}")
+            _record_optimizer_poll_diag(f"Fehler: {(result or {}).get('message')}", network=bool((result or {}).get("network_error")))
         else:
             _record_optimizer_poll_diag("Antwort ohne Optimierungslauf")
         if is_last:
@@ -14629,11 +14741,13 @@ def _optimizer_run_indicates_timeout(optimizer_run):
 # ----------------------------------------------------------------------------
 OPTIMIZER_PROBLEM_ID = "optimizer_no_result"
 OPTIMIZER_PROBLEM_MESSAGE = "Die Optimierung hat kein Ergebnis geliefert, der Einsatzplan wird deshalb nicht aktualisiert."
+OPTIMIZER_SEND_PROBLEM_MESSAGE = "Die Daten konnten nicht an shyft-power übergeben werden, der Einsatzplan wird deshalb nicht aktualisiert."
 OPTIMIZER_PROBLEM_REPORT_SENT = " Ein Fehlerbericht wurde automatisch an shyft-power gesendet."
 OPTIMIZER_PROBLEM_SUPPORT_HINT = " Besteht das Problem weiter, öffne den Hilfe-Assistenten (Symbol unten rechts) und sende uns über „Log senden“ dein Log."
 OPTIMIZER_DIAG_TEXT_CHARS = 200
 OPTIMIZER_DIAG_MAX_SENDS = 3
-_optimizer_diag = {"sends": [], "poll": None}
+# poll_network_only: None = noch keine Nachfrage seit dem Senden, True = alle bisherigen scheiterten nur am Netzwerk des Nutzers
+_optimizer_diag = {"sends": [], "poll": None, "poll_network_only": None}
 
 
 def _optimizer_diag_clean(text, limit=OPTIMIZER_DIAG_TEXT_CHARS):
@@ -14662,8 +14776,10 @@ def _record_optimizer_send_diag(submitted_at, optimizer_period, attempt, result)
         print("[Shyft] Optimizer-Diagnose (Senden) konnte nicht festgehalten werden:", repr(e))
 
 
-def _record_optimizer_poll_diag(outcome):
+def _record_optimizer_poll_diag(outcome, network=False):
     try:
+        previous = _optimizer_diag.get("poll_network_only")
+        _optimizer_diag["poll_network_only"] = network if previous is None else (previous and network)
         _optimizer_diag["poll"] = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"), "outcome": _optimizer_diag_clean(outcome)}
     except Exception as e:
         print("[Shyft] Optimizer-Diagnose (Nachfrage) konnte nicht festgehalten werden:", repr(e))
@@ -14695,7 +14811,7 @@ def _optimizer_diagnostics_text():
     return "Diagnose: " + " | ".join(parts)
 
 
-def _report_optimizer_failure(error_type, message):
+def _report_optimizer_failure(error_type, message, problem_message=OPTIMIZER_PROBLEM_MESSAGE):
     "Fehlerbericht (mit Diagnose) an shyft-power und Problem-Karte fuer den Nutzer. Wirft nie."
     try:
         sent = log_error_to_shyft("optimizer_wait", error_type, f"{message}\n{_optimizer_diagnostics_text()}")
@@ -14704,7 +14820,38 @@ def _report_optimizer_failure(error_type, message):
         sent = False
     problem_registry.register(
         OPTIMIZER_PROBLEM_ID,
-        OPTIMIZER_PROBLEM_MESSAGE + (OPTIMIZER_PROBLEM_REPORT_SENT if sent else "") + OPTIMIZER_PROBLEM_SUPPORT_HINT)
+        problem_message + (OPTIMIZER_PROBLEM_REPORT_SENT if sent else "") + OPTIMIZER_PROBLEM_SUPPORT_HINT)
+
+
+def _optimizer_send_failure(result):
+    """Wie ist das Senden an update_site_addon ausgegangen? None = angenommen (2xx), "network" = keine Antwort von shyft-power, weil das
+    Netzwerk des Nutzers scheiterte (DNS, Verbindung, Zeitueberschreitung), "backend" = Bubble lehnte ab (anderer Status) oder ein
+    unerwarteter Fehler im Add-on. Die Status 400/401 behandelt sync_site_data vorher mit eigener Karte."""
+    try:
+        data = json.loads(result)
+    except (TypeError, ValueError):
+        return "backend"
+    status = data.get("external_status")
+    if status is not None:
+        return None if status < 300 else "backend"
+    return "network" if data.get("network_error") else "backend"
+
+
+def _handle_optimizer_send_failure(result, optimizer_period, attempt):
+    """True, wenn das Senden scheiterte (dann laeuft keine Optimierung - nicht auf ein Ergebnis warten). Netzwerkfehler des Nutzers werden
+    nur protokolliert (kein Fehlerbericht: weder Add-on noch Backend sind schuld, der naechste stuendliche Lauf sendet erneut); alles
+    andere geht sofort mit Diagnose an shyft-power und erscheint als Problem-Karte."""
+    failure = _optimizer_send_failure(result)
+    if failure is None:
+        return False
+    if failure == "network":
+        print("[Shyft] update_site_addon: keine Verbindung zu shyft-power (Netzwerk) - kein Warten auf ein Ergebnis, kein Fehlerbericht; der nächste stündliche Lauf sendet erneut.")
+        return True
+    _report_optimizer_failure(
+        "optimizer_send_failed",
+        f"update_site_addon wurde nicht angenommen (Versuch {attempt}, optimizer_period={optimizer_period}).",
+        OPTIMIZER_SEND_PROBLEM_MESSAGE)
+    return True
 
 
 def _handle_optimizer_timeout(submitted_at, optimizer_period, attempt):
@@ -14723,6 +14870,9 @@ def _handle_optimizer_timeout(submitted_at, optimizer_period, attempt):
 def _handle_optimizer_wait_exhausted(submitted_at, optimizer_period, attempt):
     "Nach der letzten geplanten Nachfrage (siehe OPTIMIZER_WAIT_POLL_DELAYS_MINUTES) kam kein Ergebnis - Fehler an shyft-power melden."
     _clear_pending_optimizer_wait()
+    if _optimizer_diag.get("poll_network_only"):
+        print("[Shyft] Kein Optimierungsergebnis, aber alle Nachfragen scheiterten am Netzwerk - kein Fehlerbericht (kein Fehler von Add-on oder shyft-Backend).")
+        return
     _report_optimizer_failure(
         "optimizer_no_result",
         f"Nach {OPTIMIZER_WAIT_POLL_DELAYS_MINUTES[-1]} Minuten kein Optimierungsergebnis erhalten (Versuch {attempt}, optimizer_period={optimizer_period}).",
@@ -15176,6 +15326,10 @@ def push_pv_forecast_sensor_periodically():
     with app.app_context():
         push_pv_forecast_sensor()
 
+def push_effective_price_sensor_periodically():
+    with app.app_context():
+        push_effective_price_sensor()
+
 def calibrate_pv_forecast_periodically():
     with app.app_context():
         calibrate_pv_forecast()
@@ -15339,6 +15493,9 @@ scheduler.add_job(calibrate_pv_forecast_periodically, 'cron', hour="22", minute=
 # 3-stuendlichen Wetter-Abrufen stundenaktuell - der State soll immer die JETZT laufende Stunde
 # zeigen, nicht bis zu 3h alt sein.
 scheduler.add_job(push_pv_forecast_sensor_periodically, 'cron', minute="0")
+# Strompreis-Sensor (siehe push_effective_price_sensor) zum Stundenwechsel auf die neue laufende Stunde weiterschieben -
+# frische Optimierungslaeufe pushen zusaetzlich direkt aus _write_dashboard_cache.
+scheduler.add_job(push_effective_price_sensor_periodically, 'cron', minute="0", second="5")
 # Bubbles Strompreisprognose wird dort um 05:59 und 17:59 (Europe/Berlin) aktualisiert - das Add-on holt sie einige Minuten danach (ohne Wiederholung:
 # ist sie unveraendert, faellt der Lauf aus), damit es zweimal taeglich den aktuellsten Stand hat (siehe refresh_bubble_price_prediction).
 for _refresh_hour, _refresh_minute in BUBBLE_PRICE_PREDICTION_REFRESH_TIMES:
@@ -15388,6 +15545,11 @@ if __name__ == "__main__":
         sync_dashboard_chart_data()
     except Exception as e:
         print("Failed to sync dashboard chart data at startup:", repr(e))
+
+    try:
+        push_effective_price_sensor()
+    except Exception as e:
+        print("Failed to push effective price sensor at startup:", repr(e))
 
     log_cached_plan_diagnostic()
 

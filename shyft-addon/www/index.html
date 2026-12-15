@@ -12,6 +12,7 @@
             --color-text-secondary: #5b6b8c;
             --color-accent: #2ecc71;
             --color-accent-contrast: #ffffff;
+            --color-link: #157f43;
             --color-border: #e0e6e4;
             --color-input-bg: #ffffff;
             --color-input-border: #d5dbd9;
@@ -34,6 +35,7 @@
                 --color-text: #eef2f7;
                 --color-text-secondary: #93a0bc;
                 --color-accent-contrast: #06110b;
+                --color-link: #2ecc71;
                 --color-border: #223154;
                 --color-input-bg: #0f1830;
                 --color-input-border: #2a3a5c;
@@ -42,6 +44,11 @@
                 --color-tooltip-bg: #1c2b4d;
                 --color-tooltip-text: #eef2f7;
             }
+        }
+
+        /* Links ohne eigene Regel: Markenfarbe statt Browser-Blau (auf dunklem Grund kaum lesbar) */
+        a {
+            color: var(--color-link);
         }
 
         html {
@@ -975,6 +982,40 @@
         .htWindowFormLabel {
             color: var(--color-text-secondary);
             font-size: 0.9em;
+        }
+        .gridOperatorSearch {
+            width: 100%;
+            box-sizing: border-box;
+        }
+        .gridOperatorResults {
+            max-height: 240px;
+            overflow-y: auto;
+            border: 1px solid var(--color-input-border);
+            border-radius: 8px;
+            margin-top: 4px;
+        }
+        .gridOperatorResult {
+            display: block;
+            width: 100%;
+            text-align: left;
+            padding: 8px 12px;
+            border: 0;
+            background: var(--color-input-bg);
+            color: var(--color-text);
+            cursor: pointer;
+        }
+        .gridOperatorResult:hover {
+            background: var(--color-bg-card);
+        }
+        .gridFeeYearPrompt,
+        .gridFeeResult {
+            border: 1px solid var(--color-warning);
+            border-radius: 8px;
+            padding: 12px;
+            margin: 8px 0;
+        }
+        .gridFeeResult {
+            border-color: var(--color-accent);
         }
         .htWindowAddButton {
             background: var(--color-accent);

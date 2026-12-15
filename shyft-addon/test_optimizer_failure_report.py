@@ -97,3 +97,78 @@ def test_result_clears_the_card(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "_optimizer_run_creation_ms", lambda run: 1796331957243)
     app._check_optimizer_result(datetime.now(timezone.utc), 48, 1, True, [])
     assert not app.problem_registry.is_active(app.OPTIMIZER_PROBLEM_ID)
+
+
+# --- Senden scheitert: sofort entscheiden statt 10 Minuten zu warten; Netzwerkfehler des Nutzers werden nicht gemeldet ---------------
+def test_send_classification():
+    assert app._optimizer_send_failure(json.dumps({"external_status": 200})) is None
+    assert app._optimizer_send_failure(json.dumps({"external_status": 500})) == "backend"
+    assert app._optimizer_send_failure(json.dumps({"external_status": 404})) == "backend"
+    assert app._optimizer_send_failure(json.dumps({"status": "error", "message": "x", "network_error": True})) == "network"
+    assert app._optimizer_send_failure(json.dumps({"status": "error", "message": "bug", "network_error": False})) == "backend"
+    assert app._optimizer_send_failure("kein json") == "backend"
+
+
+def test_adapter_marks_network_errors():
+    import requests
+    from shyft_adapter import is_network_error
+    assert is_network_error(requests.exceptions.ConnectionError("dns"))
+    assert is_network_error(requests.exceptions.ReadTimeout("slow"))
+    assert is_network_error(requests.exceptions.SSLError("tls"))
+    assert not is_network_error(ValueError("bug"))
+    assert not is_network_error(requests.exceptions.HTTPError("500"))
+
+
+def test_adapter_call_workflow_reports_network_error(monkeypatch):
+    import requests
+    import shyft_adapter
+    adapter = shyft_adapter.ShyftAdapter(bubble_token="prefix|1|secretsecret")
+
+    def boom(*a, **k):
+        raise requests.exceptions.ConnectionError("NameResolutionError")
+
+    monkeypatch.setattr(shyft_adapter.requests, "post", boom)
+    data = json.loads(adapter._call_workflow("update_site_addon", "{}"))
+    assert data["status"] == "error" and data["network_error"] is True
+
+
+def test_network_send_failure_is_not_reported(monkeypatch, tmp_path):
+    reports = _isolate(monkeypatch, tmp_path)
+    result = json.dumps({"status": "error", "message": "NameResolutionError", "network_error": True})
+    assert app._handle_optimizer_send_failure(result, 48, 1) is True
+    assert reports == []
+    assert not app.problem_registry.is_active(app.OPTIMIZER_PROBLEM_ID)
+
+
+def test_backend_send_failure_is_reported_at_once(monkeypatch, tmp_path):
+    reports = _isolate(monkeypatch, tmp_path)
+    _send(500, "Internal")
+    result = json.dumps({"status": "success", "external_status": 500, "external_body": "Internal"})
+    assert app._handle_optimizer_send_failure(result, 48, 1) is True
+    assert reports[0][1] == "optimizer_send_failed"
+    assert "HTTP 500" in reports[0][2] and "Diagnose:" in reports[0][2]
+    text = next(p["message"] for p in app.problem_registry.active_problems())
+    assert text.startswith(app.OPTIMIZER_SEND_PROBLEM_MESSAGE) and "Log senden" in text
+
+
+def test_successful_send_is_not_a_failure(monkeypatch, tmp_path):
+    reports = _isolate(monkeypatch, tmp_path)
+    assert app._handle_optimizer_send_failure(json.dumps({"external_status": 200}), 48, 1) is False
+    assert reports == []
+
+
+def test_only_network_failed_polls_are_not_reported(monkeypatch, tmp_path):
+    reports = _isolate(monkeypatch, tmp_path)
+    app._record_optimizer_poll_diag("Fehler: ConnectionError", network=True)
+    app._record_optimizer_poll_diag("Fehler: ReadTimeout", network=True)
+    app._handle_optimizer_wait_exhausted(None, 48, 1)
+    assert reports == []
+    assert not app.problem_registry.is_active(app.OPTIMIZER_PROBLEM_ID)
+
+
+def test_mixed_polls_are_reported(monkeypatch, tmp_path):
+    reports = _isolate(monkeypatch, tmp_path)
+    app._record_optimizer_poll_diag("Fehler: ConnectionError", network=True)
+    app._record_optimizer_poll_diag("Antwort ohne Optimierungslauf")
+    app._handle_optimizer_wait_exhausted(None, 48, 1)
+    assert reports[0][1] == "optimizer_no_result"

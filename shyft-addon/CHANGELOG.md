@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.0.45.435
+
+* **Fix: Links sind jetzt auch im dunklen Design gut lesbar.** Statt im Standard-Blau des Browsers erscheinen sie in der grünen Akzentfarbe.
+
+## 0.0.45.434
+
+* **Neuer Stromtarif "Fixer Tarif + variable Netzentgelte (Modul 3)".** Dein fester Preis gilt im Standardtarif; in den Niedertarif-Zeitfenstern sinkt er um die Differenz zum reduzierten Netzentgelt, in den Hochtarif-Zeitfenstern steigt er um die Differenz zum höheren. Netzentgelte, Zeitfenster und Quartale füllt die Netzbetreiber-Auswahl aus, von Hand geht es auch.
+
+## 0.0.45.433
+
+* **Modul 3: Netzbetreiber wählen, Werte werden automatisch eingetragen.** Im Stromtarif "Dynamischer Tarif + variable Netzentgelte" füllt die Auswahl Netzentgelte (inkl. MwSt.), Zeitfenster und Quartale aus der Par14a-Database aus. Dazu trägst du einmal die übrigen Preisbestandteile (Steuer, Umlagen, Marge) ein. Ab dem Jahreswechsel fordert dich das Add-on auf, die Werte zu aktualisieren oder zu bestätigen.
+
+## 0.0.45.432
+
+* **Strompreis-Sensor bewertet PV- und Batteriestrom jetzt mit ihren echten Kosten.** Bisher rechnete `sensor.shyft_strompreis` `costs_opt / X_sum`; dadurch wirkten Stunden mit Netzladen der Batterie doppelt so teuer und Stunden mit Batterieentladung kostenlos. Jetzt zählt je Herkunft: Netzstrom zum Netzpreis, PV-Strom zur entgangenen Einspeisevergütung, Batteriestrom zum Ladepreis seines Inhalts (gleitend mitgeführt aus PV- und Netzladung, inklusive Lade- und Entladeverlusten mit dem Wirkungsgrad aus dem Optimierungslauf), BHKW-Strom zu den Gaskosten. Das Laden der Batterie zählt nicht als Verbrauch. Neu im Attribut `forecast`: `battery_price` je Stunde.
+
+## 0.0.45.431
+
+* **Neuer Sensor `sensor.shyft_strompreis`: effektiver Strompreis aus der Optimierung.** Nicht der Börsenpreis, sondern die tatsächlichen Stromkosten je kWh laut Plan: `costs_opt` geteilt durch den Verbrauch `X_sum` der Stunde. Da PV- und Batteriestrom in `costs_opt` nichts kosten, ist das automatisch der gewichtete Preis aus PV-, Batterie- und Netzstrom; bei (fast) keinem Verbrauch gilt der Netzpreis. Aufbau wie die PV-Prognose: Zustand = Preis der laufenden Stunde in EUR/kWh, Attribut `forecast` = alle Plan-Stunden ab jetzt mit `price` (effektiv) und `grid_price` (Netzpreis). Aktualisiert nach jedem neuen Optimierungslauf, zu jeder vollen Stunde und beim Start. Im Demomodus wird kein Sensor gesetzt. Gedacht für eigene Automationen, z. B. die Spülmaschine in die günstigste Stunde schieben.
+
+## 0.0.45.430
+
+* **Optimierung: Scheitert schon das Senden, wartet das Add-on nicht mehr 10 Minuten; Netzwerkfehler des Nutzers werden nicht mehr gemeldet.** Bisher lief nach einem gescheiterten Senden an shyft-power (z. B. DNS-Fehler) trotzdem das ganze Warten auf ein Ergebnis und endete mit einem Fehlerbericht „kein Optimierungsergebnis“. Jetzt gilt: Kommt keine Antwort von shyft-power, weil das Netzwerk des Nutzers scheitert (DNS, Verbindung, TLS, Zeitüberschreitung), gibt es nur eine Logzeile – kein Warten, kein Fehlerbericht, der nächste stündliche Lauf sendet erneut. Lehnt shyft-power das Senden mit einem anderen Fehlerstatus ab (z. B. 500) oder scheitert das Add-on selbst unerwartet, geht sofort ein Fehlerbericht (`optimizer_send_failed`, mit der Diagnose aus 0.0.45.428) an shyft-power, und der Nutzer sieht die Problem-Karte „Die Daten konnten nicht an shyft-power übergeben werden …“ mit Verweis auf „Log senden“. Kommt nach erfolgreichem Senden kein Ergebnis, wird weiter gemeldet – außer alle Nachfragen scheiterten nur am Netzwerk des Nutzers. HTTP 400 (Version zu alt) und 401 (Zugangsschlüssel) laufen unverändert.
+
+## 0.0.45.429
+
+* **Fix: Strompreis-Chart zeigt die Prognose wieder gestrichelt.** Seit den 15-Minuten-Preisen waren die einzelnen Linienstücke auf dem Handy kürzer als ein Strich, jedes begann das Muster von vorn und die Prognose wirkte durchgezogen. Das Strichmuster läuft jetzt über die Stücke hinweg fort.
+
 ## 0.0.45.428
 
 * **Kein Optimierungsergebnis: Fehlerbericht mit kurzer Diagnose und Hinweis für den Nutzer.** Kommt nach dem Senden an shyft-power kein Ergebnis (nach 10 Minuten Nachfragen bzw. nach den Timeout-Wiederholungen), hängt das Add-on dem automatischen Fehlerbericht jetzt eine kurze Diagnose an: HTTP-Status und Antwortauszug des Sendens (`update_site_addon`, höchstens die letzten drei Versuche), Ergebnis der letzten Nachfrage und den Zeitpunkt der letzten erfolgreichen Optimierung. Kein Add-on-Log, keine Geräte, Entity-IDs, Sensorwerte oder Preise; Zugangsdaten werden geschwärzt, jeder Textteil ist gekürzt. Bisher blieb ein stiller Fehler (z. B. HTTP 500 oder Zeitüberschreitung beim Senden) für shyft-power unsichtbar. Der Nutzer sieht dazu oben die Problem-Karte „Die Optimierung hat kein Ergebnis geliefert …“ mit dem Hinweis, dass ein Fehlerbericht gesendet wurde, und dem Verweis auf den Hilfe-Assistenten („Log senden“). Die Karte verschwindet, sobald wieder ein Optimierungsergebnis ankommt. Keine Änderung in Bubble nötig (`error_message` ist ein Freitext).

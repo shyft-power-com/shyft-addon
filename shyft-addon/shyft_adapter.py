@@ -9,6 +9,12 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+def is_network_error(error):
+    """True, wenn ein Aufruf an shyft-power am Netzwerk des Nutzers scheiterte (DNS, Verbindung, TLS, Zeitueberschreitung) - also keine
+    Antwort von Bubble kam. Das ist weder ein Fehler des Add-ons noch des shyft-Backends und soll nicht gemeldet werden."""
+    return isinstance(error, (requests.exceptions.ConnectionError, requests.exceptions.Timeout))
+
+
 # Communicates with shyft on bubble
 class ShyftAdapter:
 
@@ -168,7 +174,7 @@ class ShyftAdapter:
             response.raise_for_status()
             return response.json()
         except Exception as e:
-            return {"status": "error", "message": str(e)}
+            return {"status": "error", "message": str(e), "network_error": is_network_error(e)}
 
     def _call_workflow(self,
                        workflow_name: str,
@@ -196,7 +202,7 @@ class ShyftAdapter:
                 "external_status": status_code,
                 "external_body": (response.text or "")[:300]})
         except Exception as e:
-            return json.dumps({"status": "error", "message": str(e)})
+            return json.dumps({"status": "error", "message": str(e), "network_error": is_network_error(e)})
 
     def _create_complete_uri(self, workflow_name: str) -> str:
         bubble_uri = BUBBLE_URI_TEST if True == self.development_mode else BUBBLE_URI_PRD

@@ -47,7 +47,7 @@ Was shyft-power macht:
   Analyse (nur Testumgebung), Konfiguration.
 
 Konfiguration:
-- "Strom": Tarif (Fixer Tarif, Hoch-/Niedertarif, Dynamischer Tarif), Einspeisevergütung und optional
+- "Strom": Tarif (Fixer Tarif, Fixer Tarif + variable Netzentgelte (Modul 3), Hoch-/Niedertarif, Dynamischer Tarif), Einspeisevergütung und optional
   "Netz: Aktuelle Leistung" (mehrere Sensoren moeglich, z.B. getrennte Sensoren fuer Bezug und Einspeisung:
   unter den Sensoren, die gerade aktuell melden - Aktualisierung hoechstens 1 Minute hinter dem aktuellsten -,
   gewinnt der mit dem groessten Betrag; ein zu traeger Sensor, etwa der des Wechselrichters, zaehlt dann nicht
