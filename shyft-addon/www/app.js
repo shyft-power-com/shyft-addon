@@ -36,7 +36,7 @@ const helpinformation = {
     },
     'photovoltaic_powerflow_load': {
         label: 'Haushalt: Aktuelle Leistung',
-        description: ' Die Leistung (in kW), die dein Haushalt aktuell verbraucht.'
+        description: ' Die Leistung (in kW), die dein Haushalt aktuell verbraucht. Wird sie von mehreren Sensoren gemessen, kannst du über „Weiteren Sensor hinzufügen“ weitere angeben; Shyft addiert sie.'
     },
     'photovoltaic_powerflow_pv': {
         label: 'PV: Aktuelle Leistung',
@@ -44,11 +44,11 @@ const helpinformation = {
     },
     'photovoltaic_powerflow_grid': {
         label: 'Netz: Aktuelle Leistung',
-        description: ' Die aktuelle Leistung (in kW), die dein Haushalt aus dem öffentlichen Stromnetz bezieht bzw. dorthin einspeist. Du kannst den Wechselrichter-Sensor zusätzlich zu einem optional in der "Strom-Kachel" hinterlegten Sensor angeben. Sind mehrere Sensoren hinterlegt, betrachtet Shyft nur die, die gerade aktuell melden (Aktualisierung höchstens eine Minute hinter dem aktuellsten), und nimmt davon den Wert mit dem größten Betrag - ein träger Sensor wie der des Wechselrichters zählt dann nicht mit.'
+        description: ' Die aktuelle Leistung (in kW), die dein Haushalt aus dem öffentlichen Stromnetz bezieht bzw. dorthin einspeist. Du kannst den Wechselrichter-Sensor zusätzlich zu einem optional in der "Strom-Kachel" hinterlegten Sensor angeben. Sind mehrere Sensoren in der Strom-Kachel hinterlegt, betrachtet Shyft nur die, die gerade aktuell melden (Aktualisierung höchstens eine Minute hinter dem aktuellsten), und nimmt davon den Wert mit dem größten Betrag - ein träger Sensor wie der des Wechselrichters zählt dann nicht mit. Misst dein Gerät Netzbezug und Einspeisung getrennt (zwei positive Sensoren), füge über „Weiteren Sensor hinzufügen“ den zweiten hinzu: Shyft rechnet die Einspeisung negativ und addiert beide - auch in der Historie. Wähle dort nur Sensoren, die sich ergänzen.'
     },
     'photovoltaic_powerflow_battery': {
         label: 'Batterie: Aktuelle Leistung',
-        description: ' Die aktuelle Leistung (in kW), mit dem deine Batterie geladen (positiver Wert) oder entladen (negativer Wert) wird.'
+        description: ' Die aktuelle Leistung (in kW), mit dem deine Batterie geladen (positiver Wert) oder entladen (negativer Wert) wird. Misst dein Gerät Laden und Entladen getrennt (zwei positive Sensoren), füge über „Weiteren Sensor hinzufügen“ den zweiten hinzu: Shyft rechnet das Entladen negativ und addiert beide - auch in der Historie. Wähle dort nur Sensoren, die sich ergänzen.'
     },
     'battery_state_of_charge': {
         label: 'Ladestand',
@@ -1057,6 +1057,7 @@ async function saveConfigurationNow() {
         "wallboxMaxPhases": configData["wallboxMaxPhases"] ?? 3,
         "wallboxMaxCurrentAmps": configData["wallboxMaxCurrentAmps"] ?? 16,
         "batteryFlowSignOverride": configData["batteryFlowSignOverride"] ?? null,
+        "powerSensorSigns": configData["powerSensorSigns"] ?? {},
         "evChargeRule": configData["evChargeRule"] ?? evChargeRuleFromLegacy(configData["evSocNormal"]),
         // Bis 0.0.44.33 fehlten alle uebrigen "einfachen" staticConfig-Felder (Waermepumpe/Batterie/
         // Strompreise/Optimierung) hier komplett - sie wurden per change-Handler nur lokal in
@@ -4418,7 +4419,12 @@ function renderSectionBodyContent(bodyDiv, section, entryIds) {
                         ? section.sensors.filter(k => k !== 'sonstiger_verbraucher_switch_entities')
                         : section.sensors;
         if (topSensorKeys.length > 0) {
-            bodyDiv.appendChild(buildMappingTable(topSensorKeys, configData["sensorMappings"] || {}, sectionHelpInformation(section), VALUE_POSTFIX, key => sensorDatalistIds[key], true));
+            // Wechselrichter: Haushalt/Netz/Batterie nehmen weitere Sensoren auf (z.B. SENEC mit getrenntem Bezug/Einspeisung) -
+            // die Zusatz-Zeilen haengen sich unter die jeweilige Einzelzeile und folgen jeder Aenderung des ersten Sensors.
+            const onPowerFieldChange = section.key === 'wechselrichter' ? () => refreshMultiPowerControls(bodyDiv, sensorDatalistIds) : undefined;
+            const mappingTable = buildMappingTable(topSensorKeys, configData["sensorMappings"] || {}, sectionHelpInformation(section), VALUE_POSTFIX, key => sensorDatalistIds[key], true, undefined, onPowerFieldChange);
+            bodyDiv.appendChild(mappingTable);
+            if (section.key === 'wechselrichter') refreshMultiPowerControls(bodyDiv, sensorDatalistIds);
         }
         if (section.key === 'heizstab') {
             bodyDiv.appendChild(buildHeatingRodMaxPowerField());
@@ -8086,6 +8092,156 @@ function buildMultiSensorField(sensorKey, entityPool = allSensorIdOptions) {
 
     updateButtonText();
     return container;
+}
+
+// ---------------------------------------------------------------------------
+// Mehrere Sensoren je Leistungsfeld (Haushalt/Netz/Batterie der Wechselrichter-Kachel), z.B. SENEC mit getrenntem Netzbezug/
+// Netzeinspeisung bzw. Laden/Entladen. Der erste Sensor bleibt das normale Eingabefeld (sensorMappings[key]), weitere stehen in
+// sensorMappings[key + '_additional'] (Liste). Das Vorzeichen je Sensor (nur Netz und Batterie, nur bei mehreren Sensoren) bestimmt
+// das Backend (Name -> SOC-Verlauf -> Standard, siehe power_sensors.py); hier kann es manuell umgeschaltet werden
+// (configData['powerSensorSigns'][entity_id] = 'plus' | 'minus', fehlt = automatisch).
+// ---------------------------------------------------------------------------
+const MULTI_POWER_KEYS = ['photovoltaic_powerflow_load', 'photovoltaic_powerflow_grid', 'photovoltaic_powerflow_battery'];
+const POWER_SIGN_LABELS = {
+    'photovoltaic_powerflow_grid': {plus: 'Netzbezug (+)', minus: 'Einspeisung (−)'},
+    'photovoltaic_powerflow_battery': {plus: 'Laden (+)', minus: 'Entladen (−)'},
+};
+const POWER_SIGN_SOURCE_LABELS = {manual: 'manuell', name: 'aus dem Namen', detected: 'aus dem Ladestand erkannt', default: 'Standard'};
+
+function additionalSensorIds(key) {
+    const list = ((configData['sensorMappings'] || {})[key + '_additional']);
+    return Array.isArray(list) ? list.filter(Boolean) : [];
+}
+
+function setAdditionalSensorIds(key, ids) {
+    configData['sensorMappings'] = configData['sensorMappings'] || {};
+    configData['sensorMappings'][key + '_additional'] = ids.filter(Boolean);
+}
+
+// Effektives Vorzeichen je Sensor laut Backend: {key: {entity_id: {sign: 1|-1, source}}} - nur fuer Felder mit mehreren Sensoren.
+async function fetchPowerSensorSigns() {
+    try {
+        return await getJson(insideHomeAssistant + '/power-sensor-signs');
+    } catch (err) {
+        console.log(err);
+        return {};
+    }
+}
+
+function buildPowerSignSelect(key, entityId, signInfo, onChange) {
+    const labels = POWER_SIGN_LABELS[key];
+    const select = document.createElement('select');
+    select.className = 'powerSignSelect';
+    select.setAttribute('aria-label', 'Vorzeichen dieses Sensors');
+    const auto = document.createElement('option');
+    auto.value = '';
+    if (signInfo) {
+        auto.textContent = `Automatisch: ${signInfo.sign > 0 ? labels.plus : labels.minus} (${POWER_SIGN_SOURCE_LABELS[signInfo.source] || signInfo.source})`;
+    } else {
+        auto.textContent = 'Automatisch';
+    }
+    select.appendChild(auto);
+    for (const [value, label] of [['plus', labels.plus], ['minus', labels.minus]]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        select.appendChild(option);
+    }
+    select.value = ((configData['powerSensorSigns'] || {})[entityId]) || '';
+    select.addEventListener('change', async () => {
+        const signs = {...(configData['powerSensorSigns'] || {})};
+        if (select.value) signs[entityId] = select.value; else delete signs[entityId];
+        configData['powerSensorSigns'] = signs;
+        await autoSave();
+        if (onChange) onChange();
+    });
+    return select;
+}
+
+// Baut (neu) die Zusatz-Zeilen unter den Eingabefeldern Haushalt/Netz/Batterie der Wechselrichter-Kachel.
+async function refreshMultiPowerControls(bodyDiv, sensorDatalistIds) {
+    const signs = await fetchPowerSensorSigns();
+    for (const key of MULTI_POWER_KEYS) {
+        const input = document.getElementById(key + VALUE_POSTFIX);
+        if (!input) continue;
+        const valueCell = input.closest('td');
+        if (!valueCell) continue;
+        let box = valueCell.querySelector('.multiPowerExtras');
+        if (box) box.remove();
+        box = buildMultiPowerBox(key, input, sensorDatalistIds[key], signs[key] || {}, () => refreshMultiPowerControls(bodyDiv, sensorDatalistIds));
+        valueCell.appendChild(box);
+    }
+}
+
+function buildMultiPowerBox(key, primaryInput, datalistId, signInfoByEntity, rebuild) {
+    const box = document.createElement('div');
+    box.className = 'multiPowerExtras';
+    const hasSign = key in POWER_SIGN_LABELS;
+    let extras = additionalSensorIds(key);
+    const primaryId = extractEntityId(primaryInput.value);
+
+    if (extras.length > 0 && primaryId && hasSign) {
+        const row = document.createElement('div');
+        row.className = 'multiPowerRow';
+        const label = document.createElement('span');
+        label.className = 'multiPowerRowLabel';
+        label.textContent = 'Erster Sensor zählt als';
+        row.appendChild(label);
+        row.appendChild(buildPowerSignSelect(key, primaryId, signInfoByEntity[primaryId], rebuild));
+        box.appendChild(row);
+    }
+
+    function commit(nextIds) {
+        setAdditionalSensorIds(key, nextIds);
+        return autoSave().then(rebuild);
+    }
+
+    extras.forEach((entityId, index) => {
+        const row = document.createElement('div');
+        row.className = 'multiPowerRow';
+        const input = document.createElement('input');
+        input.className = 'sensorInput';
+        input.setAttribute('autocomplete', 'off');
+        input.value = formatEntityDisplay(entityId);
+        input.addEventListener('change', () => {
+            const next = [...extras];
+            next[index] = extractEntityId(input.value);
+            commit(next);
+        });
+        const wrapper = wrapEntityInputWithClear(attachEntityDropdown(input, {datalistId, headerText: 'Home-Assistant-Entität'}), input);
+        wrapper.classList.add('multiPowerInput');
+        row.appendChild(wrapper);
+        if (hasSign) row.appendChild(buildPowerSignSelect(key, entityId, signInfoByEntity[entityId], rebuild));
+        box.appendChild(row);
+    });
+
+    // Weiteren Sensor hinzufuegen: erst ab einem gewaehlten ersten Sensor; leeres Zusatzfeld wird erst mit Auswahl gespeichert.
+    if (primaryId) {
+        const addButton = document.createElement('button');
+        addButton.type = 'button';
+        addButton.className = 'multiPowerAddButton';
+        addButton.textContent = '+ Weiteren Sensor hinzufügen';
+        addButton.addEventListener('click', () => {
+            addButton.hidden = true;
+            const row = document.createElement('div');
+            row.className = 'multiPowerRow';
+            const input = document.createElement('input');
+            input.className = 'sensorInput';
+            input.setAttribute('autocomplete', 'off');
+            input.placeholder = 'Sensor wählen';
+            input.addEventListener('change', () => {
+                const chosen = extractEntityId(input.value);
+                if (chosen) commit([...extras, chosen]); else rebuild();
+            });
+            const wrapper = wrapEntityInputWithClear(attachEntityDropdown(input, {datalistId, headerText: 'Home-Assistant-Entität'}), input);
+            wrapper.classList.add('multiPowerInput');
+            row.appendChild(wrapper);
+            box.insertBefore(row, addButton);
+            input.focus();
+        });
+        box.appendChild(addButton);
+    }
+    return box;
 }
 
 function buildMappingRow(key, value, helpInfo, valuePostfix, datalistId, showLiveValue, toggleChecked, onChange) {

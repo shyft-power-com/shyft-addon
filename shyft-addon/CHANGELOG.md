@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.45.437
+
+* **Mehrere Sensoren für Haushalt, Netz und Batterie am Wechselrichter.** Messen deine Geräte Netzbezug und Einspeisung bzw. Batterie-Laden und -Entladen getrennt (zwei positive Sensoren, z. B. SENEC), fügst du unter dem jeweiligen Feld über „+ Weiteren Sensor hinzufügen“ den zweiten Sensor hinzu. Shyft addiert die Werte mit dem richtigen Vorzeichen (Netz: Bezug positiv, Einspeisung negativ; Batterie: Laden positiv, Entladen negativ) – für die aktuelle Anzeige, den Energiefluss, die an shyft-power gesendeten Werte und die Historie im Energie-Archiv (Kosten, Ist-Verbrauch). Beim Haushalt werden die Werte einfach addiert. Mit nur einem Sensor im Feld ändert sich nichts.
+* **Vorzeichen-Erkennung bei mehreren Sensoren:** zuerst anhand des Namens („Einspeisung“, „Entladung“, „export“, „discharge“ …), sonst bei der Batterie aus dem Ladestand-Verlauf der letzten Tage, sonst positiv. Hinter jedem Sensor zeigt eine Auswahl „Automatisch: … (aus dem Namen)“ das Ergebnis und lässt sich manuell auf „Netzbezug (+)“ / „Einspeisung (−)“ bzw. „Laden (+)“ / „Entladen (−)“ umstellen. Der zusätzliche Netzsensor in der Strom-Kachel bleibt unverändert.
+
 ## 0.0.45.436
 
 * **Einrichtungs-Hinweise überarbeitet.** In der Karte auf der Konfigurationsseite steht, solange noch kein Konto existiert, jetzt „Richte die folgenden Geräte ein. Anschließend berechnet shyft automatisch den ersten Gerätefahrplan.“ statt des Hinweises zum Steuerungstest. Der Hinweis oben im Dashboard nennt in diesem Zustand den Demomodus und die Zahl der offenen Schritte („Demomodus. Noch 7 Schritte, bis dein System eingerichtet ist“). Die Formulierung „… bis dein System eingerichtet ist“ gilt jetzt auch in der Karte.

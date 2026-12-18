@@ -4,6 +4,7 @@ from shyft_adapter import ShyftAdapter, is_network_error
 from constants import DEV_ACCESS_KEY_PREFIX
 from live_entity_watcher import LiveEntityWatcher
 import problem_registry
+import power_sensors
 import assistant
 import pv_forecast
 import effective_price
@@ -416,6 +417,30 @@ def _has_received_optimization():
             return bool(json.load(f).get("optimizer_run_id"))
     except Exception:
         return False
+
+
+@app.route("/power-sensor-signs", methods=["GET"])
+def powerSensorSignsEndpoint():
+    """Effektives Vorzeichen je Sensor der Wechselrichter-Felder Netz/Batterie, die MEHRERE Sensoren enthalten (siehe power_sensors):
+    {feld: {entity_id: {"sign": 1|-1, "source": "manual"|"name"|"detected"|"default"}}}. Grundlage der Anzeige 'Automatisch: Entladen (-)'
+    samt Umschalter im Frontend. Felder mit nur einem Sensor fehlen (dort gilt der Rohwert)."""
+    config = _read_current_config()
+    result = {}
+    for key in power_sensors.SIGNED_POWER_KEYS:
+        if not _is_multi_power_field(config, key):
+            continue
+        per_entity = {}
+        for entity_id in power_sensors.field_entity_ids(config.get("sensorMappings"), key):
+            try:
+                friendly_name = homeassistant_adapter.load_entity_state(entity_id).friendly_name
+            except Exception:
+                friendly_name = None
+            per_entity[entity_id] = {
+                "sign": power_sensors.resolve_sign(config, key, entity_id, friendly_name),
+                "source": power_sensors.sign_source(config, key, entity_id, friendly_name),
+            }
+        result[key] = per_entity
+    return jsonify(result)
 
 
 @app.route("/account-status", methods=["GET"])
@@ -5549,6 +5574,20 @@ def _is_feed_in_sensor_name(entity_id, friendly_name):
     return "einspeise" in haystack
 
 
+def _is_multi_power_field(config, sensor_key):
+    "True, wenn das Wechselrichter-Feld sensor_key mehrere Sensoren enthaelt (und nicht im Demo-Modus ist), siehe power_sensors."
+    return power_sensors.is_multi(config, sensor_key) and not is_demo_sensor(config, sensor_key)
+
+
+def _power_field_live(config, sensor_key):
+    "(kW, last_updated) eines Mehrfach-Sensor-Feldes (Haushalt/Netz/Batterie) als vorzeichenrichtige Summe - (None, None), wenn kein Sensor lesbar ist."
+    return power_sensors.read_live(
+        config, sensor_key,
+        load_state=homeassistant_adapter.load_entity_state,
+        to_kw=lambda state: convert_to_expected_unit(sensor_key, state.state, state.unit)[0],
+        on_health=lambda entity_id, ok: _note_sensor_health(sensor_key, entity_id, ok))
+
+
 def _grid_power_entity_ids(config):
     """Alle fuer die aktuelle Netzleistung konfigurierten Entitaeten: der (optionale) Wechselrichter-
     Sensor 'photovoltaic_powerflow_grid' UND/ODER die (optionalen, mehreren) 'Strom'-Kachel-Sensoren
@@ -5597,7 +5636,17 @@ def _read_grid_power_kw_with_timestamp(config):
     groesser") waere dafuer deutlich aufwendiger - laut Nutzer-Entscheidung erstmal zurueckgestellt,
     ggf. spaeter nachziehen."""
     readings = []  # (value, updated)
+    field_ids = set()
+    if _is_multi_power_field(config, "photovoltaic_powerflow_grid"):
+        # Mehrere Sensoren im Wechselrichter-Feld (z.B. SENEC mit getrenntem Bezug/Einspeisung): zusammen EIN Messwert
+        # (vorzeichenrichtige Summe, siehe power_sensors) - er tritt gegen die 'Strom'-Kachel-Sensoren an wie bisher der Einzelsensor.
+        field_ids = set(power_sensors.field_entity_ids(config.get("sensorMappings"), "photovoltaic_powerflow_grid"))
+        group_value, group_updated = _power_field_live(config, "photovoltaic_powerflow_grid")
+        if group_value is not None:
+            readings.append((group_value, group_updated))
     for entity_id in _grid_power_entity_ids(config):
+        if entity_id in field_ids:
+            continue
         try:
             state = homeassistant_adapter.load_entity_state(entity_id)
             value, _ = convert_to_expected_unit("photovoltaic_powerflow_grid", state.state, state.unit)
@@ -5781,7 +5830,8 @@ def _reconcile_orphaned_sensor_problems():
     # ewig stehen, weil _note_sensor_health es nicht mehr loescht. Die Netz-Mehrfachauswahl gehoert dazu.
     current_entity_ids = set()
     for key, value in (config.get("sensorMappings") or {}).items():
-        if key not in HEALTH_MONITORED_SENSOR_KEYS and key != "electricity_grid_power_sensors":
+        base_key = key[:-len(power_sensors.ADDITIONAL_SUFFIX)] if key.endswith(power_sensors.ADDITIONAL_SUFFIX) else key
+        if base_key not in HEALTH_MONITORED_SENSOR_KEYS and key != "electricity_grid_power_sensors":
             continue
         if isinstance(value, list):
             current_entity_ids.update(v for v in value if v)
@@ -5880,21 +5930,11 @@ def _read_mapped_bool_on(config, sensor_key, anything_but_off=False):
     return raw.lower() == "on"
 
 
-def detect_battery_flow_sign_convention():
-    """Bestimmt empirisch, ob am rohen photovoltaic_powerflow_battery-Sensor ein negativer oder
-    positiver Wert das Laden des Heimspeichers bedeutet - das ist (anders als beim Netz-Sensor)
-    nicht herstellerunabhaengig standardisiert. Vergleicht dazu stundenweise den SOC-Verlauf
-    (steigt/faellt) mit dem Rohwert in derselben Stunde, ueber BATTERY_SIGN_DETECTION_DAYS Tage
-    Historie - per load_entity_history_raw + _forward_fill_hourly, denselben Bausteinen wie der
-    Anwesenheits-Backfill (siehe backfill_car_presence_log). Gibt "raw_positive_is_charging",
-    "raw_negative_is_charging" oder None (zu wenig/keine eindeutige Datenbasis) zurueck - schreibt
-    NICHT selbst in die Config, das macht maybe_detect_battery_flow_sign_convention."""
-    config = _read_current_config()
-    flow_entity_id = config.get("sensorMappings", {}).get("photovoltaic_powerflow_battery", "")
-    soc_entity_id = config.get("sensorMappings", {}).get("battery_state_of_charge", "")
-    if not flow_entity_id or not soc_entity_id:
-        return None
-
+def _detect_flow_sign_for_entity(flow_entity_id, soc_entity_id):
+    """+1 (positiver Rohwert des Sensors flow_entity_id = Laden), -1 (positiver Rohwert = Entladen) oder None (zu wenig/keine
+    eindeutige Datenbasis). Vergleicht stundenweise den SOC-Verlauf (steigt/faellt) mit dem Rohwert in derselben Stunde, ueber
+    BATTERY_SIGN_DETECTION_DAYS Tage Historie - per load_entity_history_raw + _forward_fill_hourly, denselben Bausteinen wie
+    der Anwesenheits-Backfill (siehe backfill_car_presence_log)."""
     now_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     start = now_hour - timedelta(days=BATTERY_SIGN_DETECTION_DAYS)
     hours = [start + timedelta(hours=i) for i in range(int((now_hour - start).total_seconds() // 3600))]
@@ -5913,33 +5953,68 @@ def detect_battery_flow_sign_convention():
             soc_by_hour[hour_dt] = float(soc_state)
         except (TypeError, ValueError):
             pass
+    return power_sensors.vote_sign_from_soc(flow_by_hour, soc_by_hour, hours, BATTERY_SIGN_MIN_SAMPLES)
 
-    positive_votes = 0  # "Rohwert positiv waehrend SOC steigt" (bzw. negativ waehrend SOC faellt)
-    negative_votes = 0  # "Rohwert negativ waehrend SOC steigt" (bzw. positiv waehrend SOC faellt)
-    for i in range(len(hours) - 1):
-        hour_dt, next_hour = hours[i], hours[i + 1]
-        if hour_dt not in flow_by_hour or hour_dt not in soc_by_hour or next_hour not in soc_by_hour:
-            continue
-        try:
-            flow_value = float(flow_by_hour[hour_dt])
-        except (TypeError, ValueError):
-            continue
-        soc_delta = soc_by_hour[next_hour] - soc_by_hour[hour_dt]
-        if soc_delta == 0 or flow_value == 0:
-            continue  # kein eindeutiges Signal in dieser Stunde
-        if (soc_delta > 0) == (flow_value > 0):
-            positive_votes += 1
-        else:
-            negative_votes += 1
 
-    if positive_votes + negative_votes < BATTERY_SIGN_MIN_SAMPLES:
+def detect_battery_flow_sign_convention():
+    """Bestimmt empirisch, ob am rohen photovoltaic_powerflow_battery-Sensor ein negativer oder
+    positiver Wert das Laden des Heimspeichers bedeutet - das ist (anders als beim Netz-Sensor)
+    nicht herstellerunabhaengig standardisiert. Gibt "raw_positive_is_charging",
+    "raw_negative_is_charging" oder None (zu wenig/keine eindeutige Datenbasis) zurueck - schreibt
+    NICHT selbst in die Config, das macht maybe_detect_battery_flow_sign_convention."""
+    config = _read_current_config()
+    flow_entity_id = config.get("sensorMappings", {}).get("photovoltaic_powerflow_battery", "")
+    soc_entity_id = config.get("sensorMappings", {}).get("battery_state_of_charge", "")
+    if not flow_entity_id or not soc_entity_id:
         return None
-    return "raw_positive_is_charging" if positive_votes >= negative_votes else "raw_negative_is_charging"
+    sign = _detect_flow_sign_for_entity(flow_entity_id, soc_entity_id)
+    if sign is None:
+        return None
+    return "raw_positive_is_charging" if sign > 0 else "raw_negative_is_charging"
+
+
+def maybe_detect_power_sensor_signs():
+    """Mehrere Batterie-Sensoren im Feld (z.B. SENEC: Laden und Entladen getrennt): ermittelt fuer jeden Sensor, dessen Richtung weder manuell
+    festgelegt noch aus dem Namen ersichtlich ist, das Vorzeichen aus dem SOC-Verlauf und legt es in config['powerSensorSignDetected'] ab
+    (siehe power_sensors). Bereits erkannte Sensoren werden nicht erneut ausgewertet; Eintraege entfernter Sensoren verfallen. Mit nur einem
+    Sensor im Feld gilt weiterhin die bisherige Konvention-Erkennung (maybe_detect_battery_flow_sign_convention)."""
+    config = _read_current_config()
+    previous = config.get("powerSensorSignDetected") or {}
+    if not _is_multi_power_field(config, "photovoltaic_powerflow_battery"):
+        if previous:
+            config["powerSensorSignDetected"] = {}
+            _write_current_config(config)
+        return
+    entity_ids = power_sensors.field_entity_ids(config.get("sensorMappings"), "photovoltaic_powerflow_battery")
+    detected = {entity_id: sign for entity_id, sign in previous.items() if entity_id in entity_ids}
+    soc_entity_id = (config.get("sensorMappings") or {}).get("battery_state_of_charge", "")
+    manual = config.get("powerSensorSigns") or {}
+    if soc_entity_id:
+        for entity_id in entity_ids:
+            if entity_id in detected or manual.get(entity_id) in (power_sensors.SIGN_PLUS, power_sensors.SIGN_MINUS):
+                continue
+            try:
+                friendly_name = homeassistant_adapter.load_entity_state(entity_id).friendly_name
+            except Exception:
+                friendly_name = None
+            if power_sensors.name_hint("photovoltaic_powerflow_battery", entity_id, friendly_name) is not None:
+                continue  # der Name entscheidet bereits
+            sign = _detect_flow_sign_for_entity(entity_id, soc_entity_id)
+            if sign is not None:
+                detected[entity_id] = sign
+                print(f"[Shyft] Batterie-Sensor {entity_id}: Vorzeichen aus dem SOC-Verlauf erkannt ({'positiv = Laden' if sign > 0 else 'positiv = Entladen'}).")
+    if detected != previous:
+        config = _read_current_config()  # frisch lesen, falls sich die Config zwischenzeitlich geaendert hat
+        config["powerSensorSignDetected"] = detected
+        _write_current_config(config)
 
 
 def maybe_detect_battery_flow_sign_convention():
     "Versucht detect_battery_flow_sign_convention, aber nur wenn noch kein Ergebnis vorliegt und kein manueller Override gesetzt ist - re-triggerbar (Config-Save, Addon-Start, taeglicher Cron), bis genug Datenbasis vorhanden ist."
+    maybe_detect_power_sensor_signs()
     config = _read_current_config()
+    if _is_multi_power_field(config, "photovoltaic_powerflow_battery"):
+        return  # je Sensor korrigiert (siehe power_sensors), die einzelne Konvention entfaellt
     if config.get("batteryFlowSignOverride") is not None:
         return
     if config.get("batteryFlowSignConvention") is not None:
@@ -6330,8 +6405,12 @@ def compute_energy_flow_data():
         "kw": _read_mapped_numeric(config, "photovoltaic_powerflow_pv") if pv_configured else None,
         "updatedAt": _read_mapped_last_updated_iso(config, "photovoltaic_powerflow_pv") if pv_configured else None,
     }
-    load_kw = _read_mapped_numeric(config, "photovoltaic_powerflow_load") if pv_configured else None
-    load_updated_at = _read_mapped_last_updated_iso(config, "photovoltaic_powerflow_load") if pv_configured else None
+    if pv_configured and _is_multi_power_field(config, "photovoltaic_powerflow_load"):
+        load_kw, load_dt = _power_field_live(config, "photovoltaic_powerflow_load")
+        load_updated_at = load_dt.isoformat() if load_dt is not None else None
+    else:
+        load_kw = _read_mapped_numeric(config, "photovoltaic_powerflow_load") if pv_configured else None
+        load_updated_at = _read_mapped_last_updated_iso(config, "photovoltaic_powerflow_load") if pv_configured else None
     wallbox_kw = _read_mapped_numeric(config, "wallbox_current_charging_power")
     # Mit aktivem Heizstab ist die Waermepumpe deaktiviert - ihr (evtl. noch zugeordneter) Leistungssensor zaehlt nicht mehr mit.
     heatpump_kw = None if heating_rod_active(config) else _read_mapped_numeric(config, "heatpump_current_power_elect")
@@ -6349,12 +6428,21 @@ def compute_energy_flow_data():
     }
 
     battery_configured = configured("batterie")
+    if battery_configured and pv_configured and _is_multi_power_field(config, "photovoltaic_powerflow_battery"):
+        # Mehrere Sensoren: das Vorzeichen je Sensor ist schon korrigiert (positiv = laedt), die einzelne Konvention entfaellt.
+        battery_kw, battery_dt = _power_field_live(config, "photovoltaic_powerflow_battery")
+        battery_updated_at = battery_dt.isoformat() if battery_dt is not None else None
+    elif battery_configured and pv_configured:
+        battery_kw = _normalized_battery_kw(config, _read_mapped_numeric(config, "photovoltaic_powerflow_battery"))
+        battery_updated_at = _read_mapped_last_updated_iso(config, "photovoltaic_powerflow_battery")
+    else:
+        battery_kw, battery_updated_at = None, None
     result["battery"] = {
         "configured": battery_configured,
         "soc": _read_mapped_numeric(config, "battery_state_of_charge") if battery_configured else None,
         "mode": _read_mapped_raw_state(config, "battery_storage_command_mode") if battery_configured else None,
-        "kw": _normalized_battery_kw(config, _read_mapped_numeric(config, "photovoltaic_powerflow_battery")) if battery_configured and pv_configured else None,
-        "updatedAt": _read_mapped_last_updated_iso(config, "photovoltaic_powerflow_battery") if battery_configured and pv_configured else None,
+        "kw": battery_kw,
+        "updatedAt": battery_updated_at,
     }
 
     # Heizstab statt Waermepumpe (siehe heating_rod_active): das Dashboard zeigt dann an derselben Stelle den Heizstab ("isRod") mit
@@ -8400,6 +8488,9 @@ def _write_config_locked():
         key: data.get("sensorMappings", {}).get(key, "")
         for key in HEALTH_MONITORED_SENSOR_KEYS
     }
+    old_field_entity_ids = {
+        key: set(power_sensors.field_entity_ids(data.get("sensorMappings"), key)) for key in power_sensors.MULTI_POWER_KEYS
+    }
     old_battery_sensors = (
         data.get("sensorMappings", {}).get("battery_state_of_charge"),
         data.get("sensorMappings", {}).get("photovoltaic_powerflow_battery"),
@@ -8448,6 +8539,11 @@ def _write_config_locked():
         if old_entity_id and old_entity_id != new_entity_id:
             problem_registry.clear(f"sensor_unavailable:{old_entity_id}")
             problem_registry.clear(f"sensor_stale:{old_entity_id}")
+
+    for key, old_ids in old_field_entity_ids.items():
+        for removed in old_ids - set(power_sensors.field_entity_ids(data.get("sensorMappings"), key)):
+            problem_registry.clear(f"sensor_unavailable:{removed}")
+            problem_registry.clear(f"sensor_stale:{removed}")
 
     new_wallbox_mapping = data.get("wallboxConnectionStatusMapping", {})
     if new_wallbox_mapping and new_wallbox_mapping != old_wallbox_mapping:
@@ -13717,6 +13813,17 @@ def _record_energy_archive_plan_contribution(input_csv, output_csv, creation_dat
         print("[Shyft] Energie-Archiv: Plan-Beitrag konnte nicht aufgezeichnet werden:", repr(e))
 
 
+def _history_kw_series(config, sensor_key, start, end):
+    """Historie eines kW-Sensorfelds als [(Zeit, kW|None)] (None = "unknown"/"unavailable"), Werte in kW umgerechnet. Stehen im Feld
+    mehrere Sensoren (Haushalt/Netz/Batterie, siehe power_sensors), sind die Historien vorzeichenrichtig zu EINER zusammengefuehrt.
+    None ohne zugeordneten Sensor, Ausnahme bei Ladefehler."""
+    return power_sensors.history_kw(
+        config, sensor_key, start, end,
+        load_history=homeassistant_adapter.load_entity_history_raw,
+        load_state=homeassistant_adapter.load_entity_state,
+        to_kw=lambda state, unit: convert_to_expected_unit(sensor_key, state, unit)[0])
+
+
 def _sensor_history_kwh(sensor_key, start, end, config=None):
     """Positive/negative Anteile (kWh) eines kW-Sensors im Intervall [start, end) aus dessen
     HA-Historie (sensorMappings-Eintrag sensor_key). Treppenfunktions-Integration statt
@@ -13725,25 +13832,16 @@ def _sensor_history_kwh(sensor_key, start, end, config=None):
     Interpolation zwischen Messpunkten. Positive Leistung = Bezug, negative = Einspeisung (wie
     GR_sum im Optimierer). (None, None) ohne zugeordneten Sensor oder ohne Historie."""
     config = config or _read_current_config()
-    entity_id = config.get("sensorMappings", {}).get(sensor_key, "")
-    if not entity_id:
-        return None, None
     try:
-        unit = homeassistant_adapter.load_entity_state(entity_id).unit
-    except Exception:
-        unit = ""
-    try:
-        raw = homeassistant_adapter.load_entity_history_raw(entity_id, start, end)
+        raw = _history_kw_series(config, sensor_key, start, end)
     except Exception as e:
         print(f"[Shyft] Energie-Archiv: Historie von '{sensor_key}' konnte nicht geladen werden:", repr(e))
         return None, None
     if not raw:
         return None, None
     import_kwh = export_kwh = 0.0
-    for i, (last_changed, state) in enumerate(raw):
-        try:
-            kw = float(convert_to_expected_unit(sensor_key, state, unit)[0])
-        except (TypeError, ValueError):
+    for i, (last_changed, kw) in enumerate(raw):
+        if kw is None:
             continue  # "unknown"/"unavailable" etc.
         segment_start = max(last_changed, start)
         segment_end = min(raw[i + 1][0] if i + 1 < len(raw) else end, end)
@@ -13762,15 +13860,8 @@ def _sensor_history_slots_kwh(sensor_key, start, end, slot_minutes=15, config=No
     je Fenster (mit EINEM Historie-Abruf). Grundlage der viertelstundengenauen Ist-Kosten (dynamische Tarife werden viertelstuendlich abgerechnet).
     None ohne zugeordneten Sensor oder ohne Historie."""
     config = config or _read_current_config()
-    entity_id = config.get("sensorMappings", {}).get(sensor_key, "")
-    if not entity_id:
-        return None
     try:
-        unit = homeassistant_adapter.load_entity_state(entity_id).unit
-    except Exception:
-        unit = ""
-    try:
-        raw = homeassistant_adapter.load_entity_history_raw(entity_id, start, end)
+        raw = _history_kw_series(config, sensor_key, start, end)
     except Exception as e:
         print(f"[Shyft] Energie-Archiv: Historie von '{sensor_key}' konnte nicht geladen werden:", repr(e))
         return None
@@ -13779,10 +13870,8 @@ def _sensor_history_slots_kwh(sensor_key, start, end, slot_minutes=15, config=No
     slot = timedelta(minutes=slot_minutes)
     count = int(round((end - start) / slot))
     slots = [[0.0, 0.0] for _ in range(count)]
-    for i, (last_changed, state) in enumerate(raw):
-        try:
-            kw = float(convert_to_expected_unit(sensor_key, state, unit)[0])
-        except (TypeError, ValueError):
+    for i, (last_changed, kw) in enumerate(raw):
+        if kw is None:
             continue  # "unknown"/"unavailable" etc.
         seg_start = max(last_changed, start)
         seg_end = min(raw[i + 1][0] if i + 1 < len(raw) else end, end)
@@ -13909,15 +13998,7 @@ def backfill_household_usage_periodically():
 
 def _history_raw_converted_kw(sensor_key, start, end, config):
     "Rohe HA-Historie (last_changed, state) eines kW-Sensors (sensorMappings-Eintrag sensor_key), Werte bereits in kW umgerechnet. None ohne zugeordneten Sensor, Ausnahme bei Ladefehler."
-    entity_id = config.get("sensorMappings", {}).get(sensor_key, "")
-    if not entity_id:
-        return None
-    try:
-        unit = homeassistant_adapter.load_entity_state(entity_id).unit
-    except Exception:
-        unit = ""
-    raw = homeassistant_adapter.load_entity_history_raw(entity_id, start, end)
-    return [(t, convert_to_expected_unit(sensor_key, state, unit)[0]) for t, state in raw]
+    return _history_kw_series(config, sensor_key, start, end)
 
 
 def update_base_load_periodically():
@@ -15402,6 +15483,7 @@ def _on_battery_soc_live_update(entity_id, old_state, new_state):
 
 live_entity_watcher.register("photovoltaic_powerflow_grid", _on_grid_power_live_update)
 live_entity_watcher.register("electricity_grid_power_sensors", _on_grid_power_live_update)
+live_entity_watcher.register("photovoltaic_powerflow_grid" + power_sensors.ADDITIONAL_SUFFIX, _on_grid_power_live_update)
 def _on_car_home_live_update(entity_id, old_state, new_state):
     """Reagiert sofort auf einen Wechsel des optionalen Sensors "Auto - Zuhause?": kommt das Auto nach Hause (-> "Zuhause") und ist nicht
     eingesteckt, geht SOFORT (ohne Wartezeit - lieber zu frueh als zu spaet) die Ankuendigung geplanter Ladevorgaenge raus, die bisher wegen

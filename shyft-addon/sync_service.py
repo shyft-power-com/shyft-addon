@@ -1,6 +1,7 @@
 from homeassistant_adapter import HomeAssistantAdapter
 from shyft_adapter import ShyftAdapter
 from constants import CONFIG_PATH
+import power_sensors
 
 import json
 import math
@@ -607,6 +608,23 @@ class SyncService:
                 "entity_id": None,
                 "state": state,
                 "unit": unit,
+                "sensor": bubbleSensorIdentifier
+            }
+        if key in power_sensors.MULTI_POWER_KEYS and power_sensors.is_multi(data, key):
+            # Mehrere Sensoren im Feld (z.B. SENEC: Bezug/Einspeisung bzw. Laden/Entladen getrennt): vorzeichenrichtige Summe,
+            # Konvention Netz + = Bezug, Batterie + = laedt (siehe power_sensors).
+            try:
+                kw, _ = power_sensors.read_live(
+                    data, key, self.homeassistant_adapter.load_entity_state,
+                    lambda entity_state: convert_to_expected_unit(key, entity_state.state, entity_state.unit)[0])
+            except Exception:
+                return ""
+            if kw is None or _as_finite_number(kw) is None:
+                return ""
+            return {
+                "entity_id": (data.get("sensorMappings") or {}).get(key),
+                "state": f"{kw:.4f}",
+                "unit": EXPECTED_UNITS.get(key),
                 "sensor": bubbleSensorIdentifier
             }
         static_state = static_sensor_state(data, key)
