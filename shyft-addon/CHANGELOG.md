@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.0.45.436
+
+* **Einrichtungs-Hinweise überarbeitet.** In der Karte auf der Konfigurationsseite steht, solange noch kein Konto existiert, jetzt „Richte die folgenden Geräte ein. Anschließend berechnet shyft automatisch den ersten Gerätefahrplan.“ statt des Hinweises zum Steuerungstest. Der Hinweis oben im Dashboard nennt in diesem Zustand den Demomodus und die Zahl der offenen Schritte („Demomodus. Noch 7 Schritte, bis dein System eingerichtet ist“). Die Formulierung „… bis dein System eingerichtet ist“ gilt jetzt auch in der Karte.
+* **Kacheln mit Demo-Gerät bleiben immer ausgeklappt.** Pfeil und „Details einblenden“ entfallen, solange nur das Demo-Gerät gewählt ist.
+
 ## 0.0.45.435
 
 * **Fix: Links sind jetzt auch im dunklen Design gut lesbar.** Statt im Standard-Blau des Browsers erscheinen sie in der grünen Akzentfarbe.

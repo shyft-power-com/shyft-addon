@@ -1296,7 +1296,7 @@ function applyConfigFieldErrorHighlights(fieldIds, fieldHints = {}) {
 // Account-Status kommt vom Server (/account-status), unabhaengig davon welche Geraete gerade
 // konfiguriert sind (z.B. wenn der Zugangsschluessel aus irgendeinem Grund verloren ging, obwohl
 // laengst echte Geraete hinterlegt sind).
-const NEXT_STEP_FIRST_TEST_TEXT = 'Nächster Schritt: Teste die Steuerung deines Geräts. Danach legt shyft-power automatisch dein Konto an und startet die Optimierung – ein manuelles „Optimierung anstoßen“ ist dafür nicht nötig.';
+const NEXT_STEP_FIRST_TEST_TEXT = 'Richte die folgenden Geräte ein. Anschließend berechnet shyft automatisch den ersten Gerätefahrplan.';
 
 // true, wenn noch kein echtes Konto existiert (Demomodus laut Server), schon ein echtes Geraet eingerichtet ist und
 // der naechste Schritt damit der erste Steuerungstest ist. warnings: die aktuellen Konfigurationswarnungen.
@@ -1583,8 +1583,8 @@ async function renderSystemHealth() {
     }
     if (!optimizationReceived) {
         title.textContent = count === 1
-            ? 'Noch 1 Schritt, bis shyft bei dir eingerichtet ist:'
-            : `Noch ${count} Schritte, bis shyft bei dir eingerichtet ist:`;
+            ? 'Noch 1 Schritt, bis dein System eingerichtet ist:'
+            : `Noch ${count} Schritte, bis dein System eingerichtet ist:`;
     } else {
         title.textContent = count === 1
             ? 'Ein Problem erfordert deine Aufmerksamkeit:'
@@ -1861,30 +1861,41 @@ async function renderDashboardProblemBanner() {
     } catch (err) {
         console.log(err);
     }
-    if (accountIsDemo && !isFullyDemoMode() && (await fetchUntestedActionWarnings()).length > 0) {
-        // Noch kein Konto, weil noch keine Steuerung erfolgreich getestet wurde (siehe maybe_create_real_account)
-        bannerText = 'Nächster Schritt: Gerätesteuerung testen, um die Optimierung zu starten';
-    } else if (accountIsDemo && !isFullyDemoMode()) {
-        bannerText = 'Optimierung nicht möglich. Prüfe deinen shyft_access_key in der Konfiguration des Addons oder wende dich an info@shyft-power.com.';
-    } else if (isFullyDemoMode()) {
-        bannerText = 'Demomodus. Jetzt Geräte einrichten';
-    } else {
-        let problemCount = 0;
+    // Anzahl offener Einrichtungsschritte / Probleme - dieselbe Zaehlung wie in renderSystemHealth (Laufzeit-Probleme,
+    // Konfigurationswarnungen, fehlende Pflichtfelder), damit Karte und Banner dieselbe Zahl nennen.
+    const countOpenItems = async () => {
+        let n = 0;
         try {
             const health = await getJson(systemHealthUri);
             if (!health.ok) {
-                problemCount += health.problemCount || (health.problems || []).length;
+                n += health.problemCount || (health.problems || []).length;
             }
         } catch (err) {
             console.log(err);
         }
         try {
             const warningsResult = await getJson(insideHomeAssistant + '/config/warnings');
-            problemCount += (warningsResult.warnings || []).length;
+            n += (warningsResult.warnings || []).length;
         } catch (err) {
             console.log(err);
         }
-        problemCount += computeMissingRequiredFieldsWarnings().length;
+        return n + computeMissingRequiredFieldsWarnings().length;
+    };
+    if (accountIsDemo && !isFullyDemoMode() && (await fetchUntestedActionWarnings()).length > 0) {
+        // Noch kein Konto im Bubble-Backend, weil noch keine Steuerung erfolgreich getestet wurde (siehe
+        // maybe_create_real_account): bis dahin laeuft das Addon im Demomodus - Hinweis darauf plus Schrittzaehler.
+        const steps = await countOpenItems();
+        bannerText = steps === 0
+            ? 'Demomodus. Teste die Steuerung deines Geräts, um dein System einzurichten'
+            : steps === 1
+                ? 'Demomodus. Noch 1 Schritt, bis dein System eingerichtet ist'
+                : `Demomodus. Noch ${steps} Schritte, bis dein System eingerichtet ist`;
+    } else if (accountIsDemo && !isFullyDemoMode()) {
+        bannerText = 'Optimierung nicht möglich. Prüfe deinen shyft_access_key in der Konfiguration des Addons oder wende dich an info@shyft-power.com.';
+    } else if (isFullyDemoMode()) {
+        bannerText = 'Demomodus. Jetzt Geräte einrichten';
+    } else {
+        const problemCount = await countOpenItems();
         if (problemCount > 0) {
             // Wie in renderSystemHealth: vor der ersten empfangenen Optimierung ist es Einrichtung statt Problem.
             let optimizationReceived = true;
@@ -1895,8 +1906,8 @@ async function renderDashboardProblemBanner() {
             }
             if (!optimizationReceived) {
                 bannerText = problemCount === 1
-                    ? 'Noch 1 Schritt, bis shyft bei dir eingerichtet ist'
-                    : `Noch ${problemCount} Schritte, bis shyft bei dir eingerichtet ist`;
+                    ? 'Noch 1 Schritt, bis dein System eingerichtet ist'
+                    : `Noch ${problemCount} Schritte, bis dein System eingerichtet ist`;
             } else {
                 bannerText = problemCount === 1
                     ? '1 Problem erfordert deine Aufmerksamkeit'
@@ -3721,6 +3732,11 @@ function buildElectricityPricePreview(getSurcharge) {
     return {element: box, refresh, scheduleRefresh};
 }
 
+// true, wenn als einziges Geraet das Demo-Geraet gewaehlt ist.
+function isDemoOnlySelection(ids) {
+    return (ids || []).length === 1 && ids[0] === DEMO_INTEGRATION_ID;
+}
+
 let expandHeatingRodSectionOnce = false;
 function renderIntegrationSections() {
     const container = document.getElementById('deviceSections');
@@ -3824,6 +3840,17 @@ function renderIntegrationSections() {
 
         function updateBodyVisibility() {
             const hasSelection = currentIntegrationSelections[section.key].length > 0;
+            // Mit eingerichtetem Demo-Geraet bleibt die Kachel immer ausgeklappt (kein Einklappen, kein "Details einblenden").
+            const demoOnly = !sectionDisabled && hasSelection && isDemoOnlySelection(currentIntegrationSelections[section.key]);
+            if (demoOnly) {
+                expanded = true;
+                bodyDiv.style.display = '';
+                picker.style.display = '';
+                toggleButton.classList.remove('collapsed');
+                toggleButton.disabled = true;
+                showDetailsButton.style.display = 'none';
+                return;
+            }
             bodyDiv.style.display = (hasSelection && expanded && !sectionDisabled) ? '' : 'none';
             // Eingeklappt (expanded=false) zeigt NUR die Ueberschriften-Zeile - der Geraete-Dropdown
             // blendet sich mit aus, nicht nur die Sensor-Zuordnungsfelder darunter. Einklappen ist
