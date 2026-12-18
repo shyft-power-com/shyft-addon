@@ -8497,6 +8497,9 @@ def _write_config_locked():
     )
     old_pv_sensor = data.get("sensorMappings", {}).get("photovoltaic_powerflow_pv", "")
     data.update(incoming)
+    # Heizstab aktiv -> die Waermepumpe ist deaktiviert; ein Demo-Geraet daran liesse sich dann nicht mehr loeschen, also gleich entfernen.
+    if heating_rod_active(data) and (data.get("integrationMappings") or {}).get("waermepumpe") == [DEMO_INTEGRATION_ID]:
+        data["integrationMappings"]["waermepumpe"] = []
 
     script_sync_errors = {}
     for control_key, control in AUTO_MANAGED_CONTROLS.items():

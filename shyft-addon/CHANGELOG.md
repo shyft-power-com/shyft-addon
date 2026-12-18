@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.438
+
+* **Demo-Wärmepumpe verschwindet, sobald ein Heizstab eingerichtet ist.** Vorher stand das Demo-Gerät dann nur noch deaktiviert da und ließ sich nicht mehr löschen. Jetzt wird es automatisch entfernt, wenn die Wärmepumpe durch den Heizstab deaktiviert wird.
+
 ## 0.0.45.437
 
 * **Mehrere Sensoren für Haushalt, Netz und Batterie am Wechselrichter.** Messen deine Geräte Netzbezug und Einspeisung bzw. Batterie-Laden und -Entladen getrennt (zwei positive Sensoren, z. B. SENEC), fügst du unter dem jeweiligen Feld über „+ Weiteren Sensor hinzufügen“ den zweiten Sensor hinzu. Shyft addiert die Werte mit dem richtigen Vorzeichen (Netz: Bezug positiv, Einspeisung negativ; Batterie: Laden positiv, Entladen negativ) – für die aktuelle Anzeige, den Energiefluss, die an shyft-power gesendeten Werte und die Historie im Energie-Archiv (Kosten, Ist-Verbrauch). Beim Haushalt werden die Werte einfach addiert. Mit nur einem Sensor im Feld ändert sich nichts.

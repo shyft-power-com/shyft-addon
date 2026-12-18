@@ -3743,6 +3743,14 @@ function renderIntegrationSections() {
     const container = document.getElementById('deviceSections');
     container.innerHTML = '';
     const integrationMappings = configData["integrationMappings"] || {};
+    // Ein Demo-Geraet an der Waermepumpe wuerde mit aktivem Heizstab nur deaktiviert dastehen und liesse sich nicht mehr loeschen -
+    // deshalb wird es dann gleich entfernt (und nach dem Aufbau gespeichert).
+    let removedDemoHeatpump = false;
+    if (isHeatingRodActive() && isDemoSelection(integrationMappings['waermepumpe'] || [])) {
+        integrationMappings['waermepumpe'] = [];
+        configData['integrationMappings'] = integrationMappings;
+        removedDemoHeatpump = true;
+    }
 
     for (const section of INTEGRATION_SECTIONS) {
         const sectionDiv = document.createElement('div');
@@ -3901,6 +3909,7 @@ function renderIntegrationSections() {
 
         container.appendChild(sectionDiv);
     }
+    if (removedDemoHeatpump) autoSave();
 }
 
 function renderNotificationSection() {
