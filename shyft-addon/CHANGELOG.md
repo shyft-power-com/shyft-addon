@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.439
+
+* **Fix: Der Einrichtungs-Hinweis oben auf der Konfigurationsseite erschien doppelt.** Wurde die Statuskarte kurz hintereinander mehrfach neu aufgebaut (z. B. nach dem Laden und dem Speichern einer Einstellung), hängten zwei Durchläufe ihren Inhalt nacheinander an dieselbe Karte an: „Noch N Schritte …“, der Hinweistext und die Liste standen zweimal untereinander. Die Karte wird jetzt erst nach allen Abfragen in einem Zug aufgebaut, und ein veralteter Durchlauf bricht ab.
+
 ## 0.0.45.438
 
 * **Demo-Wärmepumpe verschwindet, sobald ein Heizstab eingerichtet ist.** Vorher stand das Demo-Gerät dann nur noch deaktiviert da und ließ sich nicht mehr löschen. Jetzt wird es automatisch entfernt, wenn die Wärmepumpe durch den Heizstab deaktiviert wird.

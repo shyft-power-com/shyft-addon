@@ -1526,10 +1526,16 @@ async function renderUpdateBanner() {
     banner.hidden = false;
 }
 
+// Zaehler gegen ueberlappende Aufrufe: renderSystemHealth wird von vielen Stellen angestossen und wartet
+// mehrfach auf Requests. Ohne Zaehler leeren zwei parallele Aufrufe die Karte und haengen danach beide ihren
+// Inhalt an - der Block erschien doppelt.
+let renderSystemHealthSeq = 0;
+
 async function renderSystemHealth() {
     applyTriggerButtonDemoState();
     const container = document.getElementById('systemHealthCard');
     if (!container) return;
+    const seq = ++renderSystemHealthSeq;
     let health;
     try {
         health = await getJson(systemHealthUri);
@@ -1537,6 +1543,7 @@ async function renderSystemHealth() {
         console.log(err);
         return;
     }
+    if (seq !== renderSystemHealthSeq) return;
     const problems = health.ok ? [] : (health.problems || []);
     let warnings = [];
     try {
@@ -1546,9 +1553,24 @@ async function renderSystemHealth() {
         console.log(err);
     }
     warnings = warnings.concat(computeMissingRequiredFieldsWarnings());
+    if (seq !== renderSystemHealthSeq) return;
+
+    const count = problems.length + warnings.length;
+    // Alle weiteren Abfragen VOR dem Leeren der Karte erledigen, damit der Aufbau danach ohne Wartepunkt
+    // (synchron) laeuft und sich nicht mit einem anderen Aufruf vermischt.
+    let optimizationReceived = true;
+    let awaitingFirstTest = false;
+    if (count > 0) {
+        try {
+            optimizationReceived = !!(await getJson(insideHomeAssistant + '/account-status')).hasOptimization;
+        } catch (err) {
+            console.log(err);
+        }
+        awaitingFirstTest = await isAwaitingFirstControlTest(warnings);
+        if (seq !== renderSystemHealthSeq) return;
+    }
 
     container.innerHTML = '';
-    const count = problems.length + warnings.length;
     if (count === 0) {
         const demoMode = isFullyDemoMode();
         if (!demoMode) {
@@ -1576,12 +1598,6 @@ async function renderSystemHealth() {
     const title = document.createElement('div');
     title.className = 'systemHealthCardTitle';
     // Solange noch keine Optimierung empfangen wurde, ist es Einrichtung statt Problem - werblicher formuliert.
-    let optimizationReceived = true;
-    try {
-        optimizationReceived = !!(await getJson(insideHomeAssistant + '/account-status')).hasOptimization;
-    } catch (err) {
-        console.log(err);
-    }
     if (!optimizationReceived) {
         title.textContent = count === 1
             ? 'Noch 1 Schritt, bis dein System eingerichtet ist:'
@@ -1594,7 +1610,7 @@ async function renderSystemHealth() {
     container.appendChild(title);
     // Naechster Einrichtungsschritt: Geraet ist eingerichtet, aber noch kein shyft-power-Konto - das legt das Addon
     // automatisch an, sobald die erste Steuerung erfolgreich getestet ist (siehe maybe_create_real_account).
-    if (await isAwaitingFirstControlTest(warnings)) {
+    if (awaitingFirstTest) {
         const nextStep = document.createElement('div');
         nextStep.className = 'systemHealthNextStep';
         nextStep.textContent = NEXT_STEP_FIRST_TEST_TEXT;
