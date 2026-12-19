@@ -13971,10 +13971,13 @@ def _household_usage_fine_points(config=None, sensor_key="photovoltaic_powerflow
 @app.route("/dashboard/usage-fine", methods=["GET"])
 def readUsageFine():
     "Ist-Stromverbrauch heute in 5-Minuten-Schritten (kW), siehe _household_usage_fine_points - fuer 'Dein Stromverbrauch'. Mit ?source=grid stattdessen der NETZSALDO mit Vorzeichen (Bezug positiv, Einspeisung negativ - Netz-Linie im Strompreis-Chart)."
-    if is_demo_mode():
+    sensor_key = "photovoltaic_powerflow_grid" if request.args.get("source") == "grid" else "photovoltaic_powerflow_load"
+    # Demomodus: ohne gespeicherten Schluessel gibt es keine Optimierung, aber der Wechselrichter-Sensor kann ein ECHTER sein - dann
+    # liefert seine HA-Historie echte Ist-Werte. Nur wenn das Feld selbst auf dem Demo-Geraet steht (keine Historie), bleibt die Liste leer.
+    if is_demo_mode() and is_demo_sensor(_read_current_config(), sensor_key):
         return jsonify({"status": "success", "binMinutes": USAGE_FINE_BIN_MINUTES, "points": []})
-    if request.args.get("source") == "grid":
-        points = _household_usage_fine_points(sensor_key="photovoltaic_powerflow_grid")  # Netzsaldo mit Vorzeichen: Bezug positiv, Einspeisung negativ
+    if sensor_key == "photovoltaic_powerflow_grid":
+        points = _household_usage_fine_points(sensor_key=sensor_key)  # Netzsaldo mit Vorzeichen: Bezug positiv, Einspeisung negativ
     else:
         points = _household_usage_fine_points()
     return jsonify({"status": "success", "binMinutes": USAGE_FINE_BIN_MINUTES, "points": points})

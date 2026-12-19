@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.442
+
+* **Strompreis-Chart: Netz-Linie nicht mehr aufgeblasen und im Demomodus nicht mehr erfunden.** (1) Im Demomodus zeigt „Strombezug/Einspeisung“ keine Prognose mehr aus dem Beispiel-Plan (praktisch 0 kW mit Rauschen), die neben deinen echten Wechselrichter-Werten stand. (2) Die Achsen haben eine Mindestspanne (Netz: 1 kW, Preis: 5 Cent) und Werte unter 0,05 kW zählen als 0 – vorher wurde Rauschen von ±0,002 kW auf die volle Höhe gezogen („-0.0“ an der Achse, springende Kurve), und die Preisachse reichte nur von 36,9 bis 37,1 Cent. (3) Im Demomodus liefert `/dashboard/usage-fine` jetzt die echte Historie des Wechselrichter-Sensors (Netz bzw. Haushalt), sobald dort ein echter Sensor zugeordnet ist; leer bleibt es nur, wenn das Feld auf dem Demo-Gerät steht.
+
 ## 0.0.45.441
 
 * **Einsatzplan im Demomodus: „Demo-Zahlen“ statt „Berechnet um …“.** Solange das Add-on im Demomodus läuft, stammen die Kennzahlen aus Beispieldaten, nicht aus einer Berechnung. Die Karte zeigt deshalb oben rechts das schräge „Demo“-Band und unten „Demo-Zahlen, 23:00 Uhr. Beispielwerte, kein berechneter Einsatzplan – den erstellt shyft, sobald dein System eingerichtet ist.“ statt „Berechnet um 23:00 Uhr“. Sobald ein echter Plan vorliegt, gilt wieder der bisherige Text.

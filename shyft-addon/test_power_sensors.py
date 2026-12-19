@@ -175,3 +175,20 @@ def test_sign_endpoint_and_live_grid_reading(monkeypatch):
     assert data[GRID]["sensor.einsp"] == {"sign": -1, "source": "name"}
     assert data[BATT]["sensor.entladen"] == {"sign": -1, "source": "name"}
     assert data[BATT]["sensor.akku_zufluss"] == {"sign": 1, "source": "detected"}
+
+
+def test_usage_fine_in_demo_mode_uses_real_inverter_sensor(monkeypatch):
+    "Demomodus (kein Schluessel): ist das Netz-Feld ein ECHTER Sensor, liefert /dashboard/usage-fine seine Historie; steht es auf dem Demo-Geraet, bleibt die Liste leer."
+    monkeypatch.setattr(app, "is_demo_mode", lambda: True)
+    calls = []
+    monkeypatch.setattr(app, "_household_usage_fine_points", lambda config=None, sensor_key="x", import_only=False: calls.append(sensor_key) or [["2026-12-19T10:00:00+00:00", 1.5]])
+
+    real = {"integrationMappings": {"wechselrichter": ["real_inverter"]}, "sensorMappings": {GRID: "sensor.netz"}}
+    monkeypatch.setattr(app, "_read_current_config", lambda: real)
+    data = app.app.test_client().get("/dashboard/usage-fine?source=grid").get_json()
+    assert data["points"] == [["2026-12-19T10:00:00+00:00", 1.5]] and calls == [GRID]
+
+    demo = {"integrationMappings": {"wechselrichter": ["demo"]}}
+    monkeypatch.setattr(app, "_read_current_config", lambda: demo)
+    data = app.app.test_client().get("/dashboard/usage-fine?source=grid").get_json()
+    assert data["points"] == [] and calls == [GRID]

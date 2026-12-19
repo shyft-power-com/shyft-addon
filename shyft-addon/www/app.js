@@ -9977,7 +9977,7 @@ function buildLineChart(title, unit, labels, values, options = {}) {
 }
 
 function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hidden: new Set(), toggle: null}) {
-    const {legendSuffix = '', stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null} = options;
+    const {legendSuffix = '', stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null, minSpan = null} = options;
     const width = ctx.chartWidth || 600, height = ctx.chartHeight || CHART_SVG_HEIGHT;
     // presenceForecast reserves an extra strip just above the x-axis labels for the
     // Anwesenheitsprognose overlay bar (see below). secondSeries (optionale zweite Kurve mit
@@ -10066,6 +10066,14 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     let yMin = rawMin - valueRange * 0.1;
     let yMax = rawMax + valueRange * 0.1;
     if (minY !== null) yMin = Math.max(yMin, minY);
+    // minSpan: Mindestspanne der Achse (in Anzeigeeinheiten, z.B. Cent) - bei (fast) konstanten Werten wuerde die Achse sonst
+    // auf ein winziges Fenster (z.B. 36,9 bis 37,1) aufgeblasen, in dem jedes Rauschen wie ein Sprung aussieht.
+    if (minSpan !== null && (yMax - yMin) < minSpan) {
+        const center = (yMax + yMin) / 2;
+        yMin = center - minSpan / 2;
+        yMax = center + minSpan / 2;
+        if (minY !== null) yMin = Math.max(yMin, minY);
+    }
     if (fixedMin !== null) yMin = fixedMin;
     if (fixedMax !== null) yMax = fixedMax;
     if (bandPrimary) {
@@ -10098,7 +10106,10 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
         // signed (z.B. Strombezug/Einspeisung): positive UND negative Werte - die Skala schliesst 0 immer ein und geht bei Einspeisung darunter.
         dataMin2 = Math.min(...defined2);
         const rawMin2 = secondSeries.zeroBased ? 0 : (secondSeries.signed ? Math.min(0, ...defined2) : Math.min(...defined2));
-        const rawMax2 = secondSeries.signed ? Math.max(0, ...defined2) : Math.max(...defined2);
+        let rawMax2 = secondSeries.signed ? Math.max(0, ...defined2) : Math.max(...defined2);
+        // minSpan: Mindestspanne der Achse in Einheiten des Werts (z.B. 1 kW) - sonst zieht winziges Rauschen (z.B. -0,002 kW
+        // aus dem Optimierer) auf die volle Diagrammhoehe und die Achse zeigt nur "-0.0".
+        if (secondSeries.minSpan && (rawMax2 - rawMin2) < secondSeries.minSpan) rawMax2 = rawMin2 + secondSeries.minSpan;
         const valueRange2 = (rawMax2 - rawMin2) || 1;
         // absolutePadding (z.B. 0.2 °C beim Innenraum): fester Abstand in Einheiten des Werts statt
         // 10 % der Spanne - bei einer kleinen Spanne (Innentemperatur schwankt nur um Zehntel Grad)
@@ -13105,32 +13116,45 @@ async function loadDashboardImpl() {
         } catch (err) {
             console.log(err);
         }
+        // Demomodus: der Plan stammt aus den statischen Beispieldateien - dessen Netz-Prognose (praktisch 0 kW mit Rauschen) ist
+        // erfunden und wuerde neben den echten Wechselrichter-Werten stehen. Dann nur die gemessene Netz-Linie zeigen (falls vorhanden).
+        let strompreisAccountIsDemo = false;
+        try {
+            strompreisAccountIsDemo = !!(await getJson(insideHomeAssistant + '/account-status')).isDemo;
+        } catch (err) {
+            console.log(err);
+        }
+        // Rauschen unter 0,05 kW (Anzeige: "0.0") als 0 behandeln, damit die Linie nicht zwischen -0,002 und 0 zittert.
+        const GRID_NOISE_KW = 0.05;
+        const denoiseGrid = v => (Number.isFinite(v) && Math.abs(v) < GRID_NOISE_KW ? 0 : v);
+        const gridPlanByHour = strompreisAccountIsDemo ? [] : (data.comparison_opt_grid_import || []);
         const buildStrompreisChart = () => {
             const showUsage = true;  // ob die Netzbezug-Kurve sichtbar ist, steuert die Legende (chartKey 'strompreis')
             let secondSeries = null;
-            if (showUsage && strompreisLabels.length > 0 && (gridFinePoints.length > 0 || (data.comparison_opt_grid_import || []).length > 0)) {
+            if (showUsage && strompreisLabels.length > 0 && (gridFinePoints.length > 0 || gridPlanByHour.length > 0)) {
                 const labelMs = strompreisLabels.map(l => new Date(l).getTime());
                 const lastFineMs = gridFinePoints.length ? gridFinePoints[gridFinePoints.length - 1][0] : -Infinity;
-                const optByMs = new Map((data.comparison_labels || []).map((l, k) => [new Date(l).getTime(), (data.comparison_opt_grid_import || [])[k]]));
+                const optByMs = new Map(strompreisAccountIsDemo ? [] : (data.comparison_labels || []).map((l, k) => [new Date(l).getTime(), denoiseGrid(gridPlanByHour[k])]));
                 // Stundenwerte fuer Tooltip/Skalierung: Ist = Mittel der 5-Minuten-Schritte der Stunde (fuer die
                 // laufende und vergangene Stunden), Prognose = Shyft-Plan fuer die Stunden danach.
                 const slotMs = labelMs.length > 1 ? labelMs[1] - labelMs[0] : 3600000;  // Stunden- oder Viertelstunden-Raster
                 const actual = labelMs.map(ms => {
                     const bins = gridFinePoints.filter(p => p[0] >= ms && p[0] < ms + slotMs);
-                    return bins.length ? bins.reduce((a, p) => a + p[1], 0) / bins.length : null;
+                    return bins.length ? denoiseGrid(bins.reduce((a, p) => a + p[1], 0) / bins.length) : null;
                 });
                 // Der Optimierer-Plan ist stuendlich: im Viertelstunden-Raster gilt der Stundenwert fuer alle vier Viertelstunden.
                 const optAt = ms => optByMs.get(ms - ms % 3600000);
                 const forecast = labelMs.map((ms, k) => (actual[k] === null && ms > lastFineMs && Number.isFinite(optAt(ms)) ? optAt(ms) : null));
                 secondSeries = {
                     label: 'Strombezug/Einspeisung', unit: 'kW', decimals: 1, color: 'var(--color-text-secondary)',
-                    actual, forecast, fine: gridFinePoints.length >= 2 ? gridFinePoints : null, binMs: usageFineBinMs, signed: true,
+                    actual, forecast, fine: gridFinePoints.length >= 2 ? gridFinePoints.map(([t, v]) => [t, denoiseGrid(v)]) : null, binMs: usageFineBinMs, signed: true, minSpan: 1,
                 };
             }
             return buildLineChart('Strompreis', 'Cent/kWh', strompreisLabels, strompreisValues, {
                 chartKey: 'strompreis',
                 curveLegend: true,
                 primaryLabel: 'Strompreis',
+                minSpan: 5,
                 secondSeries,
             subtitle: 'Bezug',
             legendSuffix: spotPriceSource ? ' *)' : '',
