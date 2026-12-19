@@ -2213,20 +2213,34 @@ function scoreSensorEntityForField(entity, key, historySignal) {
 // richter-Leistungsfelder danach ein zweites Mal, sobald /entity-history-signals geantwortet hat -
 // ersetzt die Optionen dann einfach neu sortiert/annotiert (siehe attachEntityDropdown: liest die
 // Datalist bei jedem Oeffnen live aus, kein Re-Render der Sektion noetig).
+// Reine Mess-Felder (Temperatur, Leistung, Batterie-SOC): auch Sensoren ANDERER Integrationen als der beim Geraet gewaehlten
+// sind waehlbar (z.B. ein Temperaturfuehler einer zweiten ASKO-/Shelly-Integration fuer den Warmwassertank des Heizstabs) -
+// sie stehen unter "Sonstige Sensoren". Bei Schreib-/Steuerfeldern bleibt es beim Kandidatenkreis der Geraete-Integration.
+const CROSS_INTEGRATION_FILTER_TYPES = ['readonly_temperature', 'device_class', 'power_unit'];
+
 function populateSensorDatalist(datalist, candidateEntities, key, historySignals) {
     const filter = SENSOR_ENTITY_FILTERS[key];
     const scored = candidateEntities
         .filter(entity => entityMatchesSensorFilter(entity, filter))
         .map(entity => ({entity, score: scoreSensorEntityForField(entity, key, (historySignals || {})[entity.entity_id])}))
         .sort((a, b) => b.score - a.score);
+    let otherIntegrationEntities = [];
+    if (filter && CROSS_INTEGRATION_FILTER_TYPES.includes(filter.type)) {
+        const candidateIds = new Set(candidateEntities.map(entity => entity.entity_id));
+        otherIntegrationEntities = allSensorIdOptions
+            .filter(entity => !candidateIds.has(entity.entity_id) && entityMatchesSensorFilter(entity, filter))
+            .sort((a, b) => String(a.label).localeCompare(String(b.label)));
+    }
     datalist.innerHTML = '';
-    for (const {entity, score} of scored) {
+    const appendOption = (entity, bucket) => {
         const option = document.createElement('option');
         option.value = entity.label;
-        option.dataset.bucket = score > 0 ? 'match' : 'other';
+        option.dataset.bucket = bucket;
         if (entity.friendly_name) option.dataset.friendlyName = entity.friendly_name;
         datalist.appendChild(option);
-    }
+    };
+    for (const {entity, score} of scored) appendOption(entity, score > 0 ? 'match' : 'other');
+    for (const entity of otherIntegrationEntities) appendOption(entity, 'other');
 }
 
 // Namens-Hinweise fuer die Warmwasserbereitungs-Schalt-/Relaisentitaet (siehe scoreDhwSwitchCandidate).

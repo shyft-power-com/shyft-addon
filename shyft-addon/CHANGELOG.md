@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.444
+
+* **Messfelder bieten jetzt auch Sensoren anderer Integrationen an.** Bisher zeigte das Dropdown etwa bei „Temperatur Warmwassertank“ (Heizstab) nur Sensoren der Integration, die bei diesem Gerät gewählt ist – gehörte der Temperaturfühler zu einem anderen Eintrag (z. B. einem zweiten ASKO-Gerät), erschien er nicht, auch nicht bei exakter Eingabe des Namens. Jetzt stehen solche Sensoren unter „Sonstige Sensoren“ (Temperatur-, Leistungs- und Batterie-Ladestand-Felder); die passenden der gewählten Integration bleiben oben unter „Passende Sensoren“. Schreib- und Steuerfelder bleiben beim bisherigen Kandidatenkreis.
+
 ## 0.0.45.443
 
 * **Dashboard: Geräte-Charts erscheinen nur noch, wenn ein passendes Gerät hinterlegt ist.** „Ladestand Auto“ ohne Auto, „Ladestand Heimspeicher“ ohne Batterie, „Raumtemperatur“ ohne Wärmepumpe und Raumtemperatur-Sensor, „Warmwasser“ ohne Wärmepumpe und Heizstab sowie „Sonstiges Gerät“ ohne sonstigen Verbraucher werden nicht mehr angezeigt – auch nicht mehr nach dem Löschen eines Demo-Geräts. Ist ein Gerät nur unvollständig eingerichtet, bleibt der Chart sichtbar (die fehlenden Angaben meldet weiter die Statuskarte). PV-Leistung, Energiefluss, Strompreis sowie Kosten und Verbrauch bleiben unverändert.
