@@ -9144,6 +9144,12 @@ function appendFossilStat(grid, fossil) {
 function buildEinsatzplanCard(einsatzplan, optimizerRunning) {
     const card = document.createElement('div');
     card.className = 'einsatzplanCard';
+    // Demomodus: erfundene Beispielzahlen statt einer Berechnung (siehe is_demo in app.py) - Band + eigener Legendentext.
+    const isDemoPlan = !!einsatzplan.is_demo;
+    if (isDemoPlan) {
+        card.classList.add('einsatzplanCard--demo');
+        card.appendChild(createDemoRibbon('Beispielzahlen – dein erster echter Plan folgt, sobald dein System eingerichtet ist'));
+    }
 
     const title = document.createElement('div');
     title.className = 'einsatzplanTitle';
@@ -9189,6 +9195,11 @@ function buildEinsatzplanCard(einsatzplan, optimizerRunning) {
     legend.className = 'einsatzplanLegend';
     // validated_at: der Plan wurde zuletzt geprueft und "passt noch" (die stuendliche Optimierung wurde deshalb uebersprungen, siehe
     // skip_hourly_optimization_if_plan_fits in app.py) - dann zaehlt dieser Zeitpunkt fuer die Farbe, nicht das Alter der Berechnung.
+    if (isDemoPlan) {
+        legend.appendChild(document.createTextNode(`Demo-Zahlen, ${formatShyftTime(einsatzplan.creation_date)} Uhr. Beispielwerte, kein berechneter Einsatzplan – den erstellt shyft, sobald dein System eingerichtet ist.`));
+        card.appendChild(legend);
+        return card;
+    }
     const validatedAt = einsatzplan.validated_at && einsatzplan.validated_at > einsatzplan.creation_date ? einsatzplan.validated_at : null;
     const ageMs = Date.now() - (validatedAt || einsatzplan.creation_date);
     const timeSpan = document.createElement('span');
@@ -12901,14 +12912,19 @@ function applyDemoChartMark(widgetEl, key) {
     if (!isDemoDashboardWidget(key)) return;
     const chartContainer = widgetEl.querySelector('.dashboardChartContainer') || widgetEl;
     chartContainer.classList.add('dashboardChartContainer--demo');
+    chartContainer.appendChild(createDemoRibbon('Demodaten – so sieht es mit einem echten Gerät aus'));
+}
+
+// Das schraege "Demo"-Band selbst (Host-Element braucht position: relative, siehe .dashboardChartContainer / .einsatzplanCard).
+function createDemoRibbon(hint) {
     const ribbonBox = document.createElement('div');
     ribbonBox.className = 'demoChartRibbon';
     const ribbonLabel = document.createElement('span');
     ribbonLabel.className = 'demoChartRibbonLabel';
     ribbonLabel.textContent = 'Demo';
-    ribbonLabel.title = 'Demodaten – so sieht es mit einem echten Gerät aus';
+    ribbonLabel.title = hint;
     ribbonBox.appendChild(ribbonLabel);
-    chartContainer.appendChild(ribbonBox);
+    return ribbonBox;
 }
 
 function updateOrAppendDashboardWidget(container, key, newEl) {

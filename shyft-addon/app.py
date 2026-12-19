@@ -2393,6 +2393,9 @@ def readDashboardChartData():
     if isinstance(einsatzplan, dict):
         # Wann der Plan zuletzt als "passt noch" bestaetigt wurde (Optimierung uebersprungen) - das Dashboard faerbt "Berechnet um ..." danach.
         einsatzplan["validated_at"] = _plan_validated_at_ms(creation_date_ms)
+        # Demomodus: der Plan stammt aus den statischen Beispiel-Dateien (siehe _load_demo_dashboard_data), nicht aus einer Berechnung -
+        # das Dashboard kennzeichnet die Karte deshalb als "Demo-Zahlen" statt "Berechnet um ...".
+        einsatzplan["is_demo"] = is_demo_mode()
 
     # Die Charts sollen mit der aktuellen Stunde beginnen, nicht mit der Stunde des letzten
     # Cache-Schreibens (siehe Nutzer-Beobachtung: um 8:56 Uhr zeigten die Charts noch 7:00 als

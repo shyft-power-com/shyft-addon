@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.441
+
+* **Einsatzplan im Demomodus: „Demo-Zahlen“ statt „Berechnet um …“.** Solange das Add-on im Demomodus läuft, stammen die Kennzahlen aus Beispieldaten, nicht aus einer Berechnung. Die Karte zeigt deshalb oben rechts das schräge „Demo“-Band und unten „Demo-Zahlen, 23:00 Uhr. Beispielwerte, kein berechneter Einsatzplan – den erstellt shyft, sobald dein System eingerichtet ist.“ statt „Berechnet um 23:00 Uhr“. Sobald ein echter Plan vorliegt, gilt wieder der bisherige Text.
+
 ## 0.0.45.440
 
 * **Dashboard-Charts von Demo-Geräten sind jetzt klar als Demo erkennbar.** Charts, die nur Daten eines Demo-Geräts zeigen (PV-Leistung, Ladestand Heimspeicher, Ladestand Auto, Raumtemperatur, Warmwasser, Sonstiges Gerät), bekommen oben rechts ein schräges „Demo“-Band und sind leicht abgedunkelt. Sie bleiben lesbar und wie gewohnt bedienbar (Tooltips, Zoom, Vergrößern); beim Überfahren des Bands erscheint „Demodaten – so sieht es mit einem echten Gerät aus“. Sobald ein echtes Gerät beteiligt ist, verschwindet die Markierung. Gemischte Ansichten (Energiefluss, Kosten, Verbrauch, Einsatzplan) bleiben unmarkiert.
