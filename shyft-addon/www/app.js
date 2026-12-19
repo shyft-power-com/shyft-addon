@@ -12938,7 +12938,34 @@ function createDemoRibbon(hint) {
     return ribbonBox;
 }
 
+// Geraete-Charts, die nur erscheinen, wenn mindestens eine der genannten Geraetekacheln (INTEGRATION_SECTIONS) ein Geraet
+// zugeordnet hat - ohne Auto kein "Ladestand Auto" usw. Ein UNVOLLSTAENDIG eingerichtetes Geraet zaehlt als zugeordnet: dann
+// bleibt der Chart sichtbar (die fehlenden Angaben meldet die Statuskarte). Nicht aufgefuehrt: PV-Leistung, Energiefluss,
+// Strompreis, Kosten/Verbrauch - die haengen nicht an einem einzelnen Geraet.
+const DEVICE_CHART_REQUIRES_ANY = {
+    ladestandAuto: ['auto'],
+    ladestandHeimspeicher: ['batterie'],
+    raumtemperatur: ['waermepumpe', 'raumtemperatur'],
+    warmwasser: ['waermepumpe', 'heizstab'],
+    sonstigesGeraet: ['sonstiger_verbraucher'],
+};
+
+function isDeviceChartRequired(key) {
+    const requiredAny = DEVICE_CHART_REQUIRES_ANY[key];
+    if (!requiredAny) return true;
+    // Konfiguration noch nicht geladen (loadConfiguration() und loadDashboard() starten beim ersten Seitenaufruf parallel):
+    // nichts ausblenden, sonst flackerten die Charts weg und wieder herein.
+    const mappings = typeof configData !== 'undefined' && configData ? configData['integrationMappings'] : null;
+    if (!mappings) return true;
+    return requiredAny.some(integrationKey => (mappings[integrationKey] || []).length > 0);
+}
+
 function updateOrAppendDashboardWidget(container, key, newEl) {
+    if (!isDeviceChartRequired(key)) {
+        const stale = container.querySelector(`[data-dashboard-widget-key="${key}"]`);
+        if (stale) stale.remove();
+        return;
+    }
     newEl.dataset.dashboardWidgetKey = key;
     applyDemoChartMark(newEl, key);
     const existing = container.querySelector(`[data-dashboard-widget-key="${key}"]`);

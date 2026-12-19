@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.443
+
+* **Dashboard: Geräte-Charts erscheinen nur noch, wenn ein passendes Gerät hinterlegt ist.** „Ladestand Auto“ ohne Auto, „Ladestand Heimspeicher“ ohne Batterie, „Raumtemperatur“ ohne Wärmepumpe und Raumtemperatur-Sensor, „Warmwasser“ ohne Wärmepumpe und Heizstab sowie „Sonstiges Gerät“ ohne sonstigen Verbraucher werden nicht mehr angezeigt – auch nicht mehr nach dem Löschen eines Demo-Geräts. Ist ein Gerät nur unvollständig eingerichtet, bleibt der Chart sichtbar (die fehlenden Angaben meldet weiter die Statuskarte). PV-Leistung, Energiefluss, Strompreis sowie Kosten und Verbrauch bleiben unverändert.
+
 ## 0.0.45.442
 
 * **Strompreis-Chart: Netz-Linie nicht mehr aufgeblasen und im Demomodus nicht mehr erfunden.** (1) Im Demomodus zeigt „Strombezug/Einspeisung“ keine Prognose mehr aus dem Beispiel-Plan (praktisch 0 kW mit Rauschen), die neben deinen echten Wechselrichter-Werten stand. (2) Die Achsen haben eine Mindestspanne (Netz: 1 kW, Preis: 5 Cent) und Werte unter 0,05 kW zählen als 0 – vorher wurde Rauschen von ±0,002 kW auf die volle Höhe gezogen („-0.0“ an der Achse, springende Kurve), und die Preisachse reichte nur von 36,9 bis 37,1 Cent. (3) Im Demomodus liefert `/dashboard/usage-fine` jetzt die echte Historie des Wechselrichter-Sensors (Netz bzw. Haushalt), sobald dort ein echter Sensor zugeordnet ist; leer bleibt es nur, wenn das Feld auf dem Demo-Gerät steht.
