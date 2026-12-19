@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.445
+
+* **Messfelder zeigen wieder nur Sensoren der beim Gerät gewählten Integration.** Die Erweiterung aus 0.0.45.444 (Sensoren anderer Integrationen unter „Sonstige Sensoren“) ist zurückgenommen: Fehlt ein erwarteter Sensor, ist meist die falsche Integration beim Gerät gewählt – die Auswahl dort ändern.
+
 ## 0.0.45.443
 
 * **Dashboard: Geräte-Charts erscheinen nur noch, wenn ein passendes Gerät hinterlegt ist.** „Ladestand Auto“ ohne Auto, „Ladestand Heimspeicher“ ohne Batterie, „Raumtemperatur“ ohne Wärmepumpe und Raumtemperatur-Sensor, „Warmwasser“ ohne Wärmepumpe und Heizstab sowie „Sonstiges Gerät“ ohne sonstigen Verbraucher werden nicht mehr angezeigt – auch nicht mehr nach dem Löschen eines Demo-Geräts. Ist ein Gerät nur unvollständig eingerichtet, bleibt der Chart sichtbar (die fehlenden Angaben meldet weiter die Statuskarte). PV-Leistung, Energiefluss, Strompreis sowie Kosten und Verbrauch bleiben unverändert.
