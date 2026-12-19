@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.0.45.445
+
+* **Messfelder zeigen wieder nur Sensoren der beim Gerät gewählten Integration.** Die Erweiterung aus 0.0.45.444 (Sensoren anderer Integrationen unter „Sonstige Sensoren“) ist zurückgenommen: Fehlt ein erwarteter Sensor, ist meist die falsche Integration beim Gerät gewählt – die Auswahl dort ändern.
+
+## 0.0.45.443
+
+* **Dashboard: Geräte-Charts erscheinen nur noch, wenn ein passendes Gerät hinterlegt ist.** „Ladestand Auto“ ohne Auto, „Ladestand Heimspeicher“ ohne Batterie, „Raumtemperatur“ ohne Wärmepumpe und Raumtemperatur-Sensor, „Warmwasser“ ohne Wärmepumpe und Heizstab sowie „Sonstiges Gerät“ ohne sonstigen Verbraucher werden nicht mehr angezeigt – auch nicht mehr nach dem Löschen eines Demo-Geräts. Ist ein Gerät nur unvollständig eingerichtet, bleibt der Chart sichtbar (die fehlenden Angaben meldet weiter die Statuskarte). PV-Leistung, Energiefluss, Strompreis sowie Kosten und Verbrauch bleiben unverändert.
+
+## 0.0.45.442
+
+* **Strompreis-Chart: Netz-Linie nicht mehr aufgeblasen und im Demomodus nicht mehr erfunden.** (1) Im Demomodus zeigt „Strombezug/Einspeisung“ keine Prognose mehr aus dem Beispiel-Plan (praktisch 0 kW mit Rauschen), die neben deinen echten Wechselrichter-Werten stand. (2) Die Achsen haben eine Mindestspanne (Netz: 1 kW, Preis: 5 Cent) und Werte unter 0,05 kW zählen als 0 – vorher wurde Rauschen von ±0,002 kW auf die volle Höhe gezogen („-0.0“ an der Achse, springende Kurve), und die Preisachse reichte nur von 36,9 bis 37,1 Cent. (3) Im Demomodus liefert `/dashboard/usage-fine` jetzt die echte Historie des Wechselrichter-Sensors (Netz bzw. Haushalt), sobald dort ein echter Sensor zugeordnet ist; leer bleibt es nur, wenn das Feld auf dem Demo-Gerät steht.
+
+## 0.0.45.441
+
+* **Einsatzplan im Demomodus: „Demo-Zahlen“ statt „Berechnet um …“.** Solange das Add-on im Demomodus läuft, stammen die Kennzahlen aus Beispieldaten, nicht aus einer Berechnung. Die Karte zeigt deshalb oben rechts das schräge „Demo“-Band und unten „Demo-Zahlen, 23:00 Uhr. Beispielwerte, kein berechneter Einsatzplan – den erstellt shyft, sobald dein System eingerichtet ist.“ statt „Berechnet um 23:00 Uhr“. Sobald ein echter Plan vorliegt, gilt wieder der bisherige Text.
+
+## 0.0.45.440
+
+* **Dashboard-Charts von Demo-Geräten sind jetzt klar als Demo erkennbar.** Charts, die nur Daten eines Demo-Geräts zeigen (PV-Leistung, Ladestand Heimspeicher, Ladestand Auto, Raumtemperatur, Warmwasser, Sonstiges Gerät), bekommen oben rechts ein schräges „Demo“-Band und sind leicht abgedunkelt. Sie bleiben lesbar und wie gewohnt bedienbar (Tooltips, Zoom, Vergrößern); beim Überfahren des Bands erscheint „Demodaten – so sieht es mit einem echten Gerät aus“. Sobald ein echtes Gerät beteiligt ist, verschwindet die Markierung. Gemischte Ansichten (Energiefluss, Kosten, Verbrauch, Einsatzplan) bleiben unmarkiert.
+
+## 0.0.45.439
+
+* **Fix: Der Einrichtungs-Hinweis oben auf der Konfigurationsseite erschien doppelt.** Wurde die Statuskarte kurz hintereinander mehrfach neu aufgebaut (z. B. nach dem Laden und dem Speichern einer Einstellung), hängten zwei Durchläufe ihren Inhalt nacheinander an dieselbe Karte an: „Noch N Schritte …“, der Hinweistext und die Liste standen zweimal untereinander. Die Karte wird jetzt erst nach allen Abfragen in einem Zug aufgebaut, und ein veralteter Durchlauf bricht ab.
+
+## 0.0.45.438
+
+* **Demo-Wärmepumpe verschwindet, sobald ein Heizstab eingerichtet ist.** Vorher stand das Demo-Gerät dann nur noch deaktiviert da und ließ sich nicht mehr löschen. Jetzt wird es automatisch entfernt, wenn die Wärmepumpe durch den Heizstab deaktiviert wird.
+
+## 0.0.45.437
+
+* **Mehrere Sensoren für Haushalt, Netz und Batterie am Wechselrichter.** Messen deine Geräte Netzbezug und Einspeisung bzw. Batterie-Laden und -Entladen getrennt (zwei positive Sensoren, z. B. SENEC), fügst du unter dem jeweiligen Feld über „+ Weiteren Sensor hinzufügen“ den zweiten Sensor hinzu. Shyft addiert die Werte mit dem richtigen Vorzeichen (Netz: Bezug positiv, Einspeisung negativ; Batterie: Laden positiv, Entladen negativ) – für die aktuelle Anzeige, den Energiefluss, die an shyft-power gesendeten Werte und die Historie im Energie-Archiv (Kosten, Ist-Verbrauch). Beim Haushalt werden die Werte einfach addiert. Mit nur einem Sensor im Feld ändert sich nichts.
+* **Vorzeichen-Erkennung bei mehreren Sensoren:** zuerst anhand des Namens („Einspeisung“, „Entladung“, „export“, „discharge“ …), sonst bei der Batterie aus dem Ladestand-Verlauf der letzten Tage, sonst positiv. Hinter jedem Sensor zeigt eine Auswahl „Automatisch: … (aus dem Namen)“ das Ergebnis und lässt sich manuell auf „Netzbezug (+)“ / „Einspeisung (−)“ bzw. „Laden (+)“ / „Entladen (−)“ umstellen. Der zusätzliche Netzsensor in der Strom-Kachel bleibt unverändert.
+
+## 0.0.45.436
+
+* **Einrichtungs-Hinweise überarbeitet.** In der Karte auf der Konfigurationsseite steht, solange noch kein Konto existiert, jetzt „Richte die folgenden Geräte ein. Anschließend berechnet shyft automatisch den ersten Gerätefahrplan.“ statt des Hinweises zum Steuerungstest. Der Hinweis oben im Dashboard nennt in diesem Zustand den Demomodus und die Zahl der offenen Schritte („Demomodus. Noch 7 Schritte, bis dein System eingerichtet ist“). Die Formulierung „… bis dein System eingerichtet ist“ gilt jetzt auch in der Karte.
+* **Kacheln mit Demo-Gerät bleiben immer ausgeklappt.** Pfeil und „Details einblenden“ entfallen, solange nur das Demo-Gerät gewählt ist.
+
 ## 0.0.45.435
 
 * **Fix: Links sind jetzt auch im dunklen Design gut lesbar.** Statt im Standard-Blau des Browsers erscheinen sie in der grünen Akzentfarbe.

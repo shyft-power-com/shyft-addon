@@ -36,7 +36,7 @@ const helpinformation = {
     },
     'photovoltaic_powerflow_load': {
         label: 'Haushalt: Aktuelle Leistung',
-        description: ' Die Leistung (in kW), die dein Haushalt aktuell verbraucht.'
+        description: ' Die Leistung (in kW), die dein Haushalt aktuell verbraucht. Wird sie von mehreren Sensoren gemessen, kannst du über „Weiteren Sensor hinzufügen“ weitere angeben; Shyft addiert sie.'
     },
     'photovoltaic_powerflow_pv': {
         label: 'PV: Aktuelle Leistung',
@@ -44,11 +44,11 @@ const helpinformation = {
     },
     'photovoltaic_powerflow_grid': {
         label: 'Netz: Aktuelle Leistung',
-        description: ' Die aktuelle Leistung (in kW), die dein Haushalt aus dem öffentlichen Stromnetz bezieht bzw. dorthin einspeist. Du kannst den Wechselrichter-Sensor zusätzlich zu einem optional in der "Strom-Kachel" hinterlegten Sensor angeben. Sind mehrere Sensoren hinterlegt, betrachtet Shyft nur die, die gerade aktuell melden (Aktualisierung höchstens eine Minute hinter dem aktuellsten), und nimmt davon den Wert mit dem größten Betrag - ein träger Sensor wie der des Wechselrichters zählt dann nicht mit.'
+        description: ' Die aktuelle Leistung (in kW), die dein Haushalt aus dem öffentlichen Stromnetz bezieht bzw. dorthin einspeist. Du kannst den Wechselrichter-Sensor zusätzlich zu einem optional in der "Strom-Kachel" hinterlegten Sensor angeben. Sind mehrere Sensoren in der Strom-Kachel hinterlegt, betrachtet Shyft nur die, die gerade aktuell melden (Aktualisierung höchstens eine Minute hinter dem aktuellsten), und nimmt davon den Wert mit dem größten Betrag - ein träger Sensor wie der des Wechselrichters zählt dann nicht mit. Misst dein Gerät Netzbezug und Einspeisung getrennt (zwei positive Sensoren), füge über „Weiteren Sensor hinzufügen“ den zweiten hinzu: Shyft rechnet die Einspeisung negativ und addiert beide - auch in der Historie. Wähle dort nur Sensoren, die sich ergänzen.'
     },
     'photovoltaic_powerflow_battery': {
         label: 'Batterie: Aktuelle Leistung',
-        description: ' Die aktuelle Leistung (in kW), mit dem deine Batterie geladen (positiver Wert) oder entladen (negativer Wert) wird.'
+        description: ' Die aktuelle Leistung (in kW), mit dem deine Batterie geladen (positiver Wert) oder entladen (negativer Wert) wird. Misst dein Gerät Laden und Entladen getrennt (zwei positive Sensoren), füge über „Weiteren Sensor hinzufügen“ den zweiten hinzu: Shyft rechnet das Entladen negativ und addiert beide - auch in der Historie. Wähle dort nur Sensoren, die sich ergänzen.'
     },
     'battery_state_of_charge': {
         label: 'Ladestand',
@@ -1057,6 +1057,7 @@ async function saveConfigurationNow() {
         "wallboxMaxPhases": configData["wallboxMaxPhases"] ?? 3,
         "wallboxMaxCurrentAmps": configData["wallboxMaxCurrentAmps"] ?? 16,
         "batteryFlowSignOverride": configData["batteryFlowSignOverride"] ?? null,
+        "powerSensorSigns": configData["powerSensorSigns"] ?? {},
         "evChargeRule": configData["evChargeRule"] ?? evChargeRuleFromLegacy(configData["evSocNormal"]),
         // Bis 0.0.44.33 fehlten alle uebrigen "einfachen" staticConfig-Felder (Waermepumpe/Batterie/
         // Strompreise/Optimierung) hier komplett - sie wurden per change-Handler nur lokal in
@@ -1296,7 +1297,7 @@ function applyConfigFieldErrorHighlights(fieldIds, fieldHints = {}) {
 // Account-Status kommt vom Server (/account-status), unabhaengig davon welche Geraete gerade
 // konfiguriert sind (z.B. wenn der Zugangsschluessel aus irgendeinem Grund verloren ging, obwohl
 // laengst echte Geraete hinterlegt sind).
-const NEXT_STEP_FIRST_TEST_TEXT = 'Nächster Schritt: Teste die Steuerung deines Geräts. Danach legt shyft-power automatisch dein Konto an und startet die Optimierung – ein manuelles „Optimierung anstoßen“ ist dafür nicht nötig.';
+const NEXT_STEP_FIRST_TEST_TEXT = 'Richte die folgenden Geräte ein. Anschließend berechnet shyft automatisch den ersten Gerätefahrplan.';
 
 // true, wenn noch kein echtes Konto existiert (Demomodus laut Server), schon ein echtes Geraet eingerichtet ist und
 // der naechste Schritt damit der erste Steuerungstest ist. warnings: die aktuellen Konfigurationswarnungen.
@@ -1525,10 +1526,16 @@ async function renderUpdateBanner() {
     banner.hidden = false;
 }
 
+// Zaehler gegen ueberlappende Aufrufe: renderSystemHealth wird von vielen Stellen angestossen und wartet
+// mehrfach auf Requests. Ohne Zaehler leeren zwei parallele Aufrufe die Karte und haengen danach beide ihren
+// Inhalt an - der Block erschien doppelt.
+let renderSystemHealthSeq = 0;
+
 async function renderSystemHealth() {
     applyTriggerButtonDemoState();
     const container = document.getElementById('systemHealthCard');
     if (!container) return;
+    const seq = ++renderSystemHealthSeq;
     let health;
     try {
         health = await getJson(systemHealthUri);
@@ -1536,6 +1543,7 @@ async function renderSystemHealth() {
         console.log(err);
         return;
     }
+    if (seq !== renderSystemHealthSeq) return;
     const problems = health.ok ? [] : (health.problems || []);
     let warnings = [];
     try {
@@ -1545,9 +1553,24 @@ async function renderSystemHealth() {
         console.log(err);
     }
     warnings = warnings.concat(computeMissingRequiredFieldsWarnings());
+    if (seq !== renderSystemHealthSeq) return;
+
+    const count = problems.length + warnings.length;
+    // Alle weiteren Abfragen VOR dem Leeren der Karte erledigen, damit der Aufbau danach ohne Wartepunkt
+    // (synchron) laeuft und sich nicht mit einem anderen Aufruf vermischt.
+    let optimizationReceived = true;
+    let awaitingFirstTest = false;
+    if (count > 0) {
+        try {
+            optimizationReceived = !!(await getJson(insideHomeAssistant + '/account-status')).hasOptimization;
+        } catch (err) {
+            console.log(err);
+        }
+        awaitingFirstTest = await isAwaitingFirstControlTest(warnings);
+        if (seq !== renderSystemHealthSeq) return;
+    }
 
     container.innerHTML = '';
-    const count = problems.length + warnings.length;
     if (count === 0) {
         const demoMode = isFullyDemoMode();
         if (!demoMode) {
@@ -1575,16 +1598,10 @@ async function renderSystemHealth() {
     const title = document.createElement('div');
     title.className = 'systemHealthCardTitle';
     // Solange noch keine Optimierung empfangen wurde, ist es Einrichtung statt Problem - werblicher formuliert.
-    let optimizationReceived = true;
-    try {
-        optimizationReceived = !!(await getJson(insideHomeAssistant + '/account-status')).hasOptimization;
-    } catch (err) {
-        console.log(err);
-    }
     if (!optimizationReceived) {
         title.textContent = count === 1
-            ? 'Noch 1 Schritt, bis shyft bei dir eingerichtet ist:'
-            : `Noch ${count} Schritte, bis shyft bei dir eingerichtet ist:`;
+            ? 'Noch 1 Schritt, bis dein System eingerichtet ist:'
+            : `Noch ${count} Schritte, bis dein System eingerichtet ist:`;
     } else {
         title.textContent = count === 1
             ? 'Ein Problem erfordert deine Aufmerksamkeit:'
@@ -1593,7 +1610,7 @@ async function renderSystemHealth() {
     container.appendChild(title);
     // Naechster Einrichtungsschritt: Geraet ist eingerichtet, aber noch kein shyft-power-Konto - das legt das Addon
     // automatisch an, sobald die erste Steuerung erfolgreich getestet ist (siehe maybe_create_real_account).
-    if (await isAwaitingFirstControlTest(warnings)) {
+    if (awaitingFirstTest) {
         const nextStep = document.createElement('div');
         nextStep.className = 'systemHealthNextStep';
         nextStep.textContent = NEXT_STEP_FIRST_TEST_TEXT;
@@ -1861,30 +1878,41 @@ async function renderDashboardProblemBanner() {
     } catch (err) {
         console.log(err);
     }
-    if (accountIsDemo && !isFullyDemoMode() && (await fetchUntestedActionWarnings()).length > 0) {
-        // Noch kein Konto, weil noch keine Steuerung erfolgreich getestet wurde (siehe maybe_create_real_account)
-        bannerText = 'Nächster Schritt: Gerätesteuerung testen, um die Optimierung zu starten';
-    } else if (accountIsDemo && !isFullyDemoMode()) {
-        bannerText = 'Optimierung nicht möglich. Prüfe deinen shyft_access_key in der Konfiguration des Addons oder wende dich an info@shyft-power.com.';
-    } else if (isFullyDemoMode()) {
-        bannerText = 'Demomodus. Jetzt Geräte einrichten';
-    } else {
-        let problemCount = 0;
+    // Anzahl offener Einrichtungsschritte / Probleme - dieselbe Zaehlung wie in renderSystemHealth (Laufzeit-Probleme,
+    // Konfigurationswarnungen, fehlende Pflichtfelder), damit Karte und Banner dieselbe Zahl nennen.
+    const countOpenItems = async () => {
+        let n = 0;
         try {
             const health = await getJson(systemHealthUri);
             if (!health.ok) {
-                problemCount += health.problemCount || (health.problems || []).length;
+                n += health.problemCount || (health.problems || []).length;
             }
         } catch (err) {
             console.log(err);
         }
         try {
             const warningsResult = await getJson(insideHomeAssistant + '/config/warnings');
-            problemCount += (warningsResult.warnings || []).length;
+            n += (warningsResult.warnings || []).length;
         } catch (err) {
             console.log(err);
         }
-        problemCount += computeMissingRequiredFieldsWarnings().length;
+        return n + computeMissingRequiredFieldsWarnings().length;
+    };
+    if (accountIsDemo && !isFullyDemoMode() && (await fetchUntestedActionWarnings()).length > 0) {
+        // Noch kein Konto im Bubble-Backend, weil noch keine Steuerung erfolgreich getestet wurde (siehe
+        // maybe_create_real_account): bis dahin laeuft das Addon im Demomodus - Hinweis darauf plus Schrittzaehler.
+        const steps = await countOpenItems();
+        bannerText = steps === 0
+            ? 'Demomodus. Teste die Steuerung deines Geräts, um dein System einzurichten'
+            : steps === 1
+                ? 'Demomodus. Noch 1 Schritt, bis dein System eingerichtet ist'
+                : `Demomodus. Noch ${steps} Schritte, bis dein System eingerichtet ist`;
+    } else if (accountIsDemo && !isFullyDemoMode()) {
+        bannerText = 'Optimierung nicht möglich. Prüfe deinen shyft_access_key in der Konfiguration des Addons oder wende dich an info@shyft-power.com.';
+    } else if (isFullyDemoMode()) {
+        bannerText = 'Demomodus. Jetzt Geräte einrichten';
+    } else {
+        const problemCount = await countOpenItems();
         if (problemCount > 0) {
             // Wie in renderSystemHealth: vor der ersten empfangenen Optimierung ist es Einrichtung statt Problem.
             let optimizationReceived = true;
@@ -1895,8 +1923,8 @@ async function renderDashboardProblemBanner() {
             }
             if (!optimizationReceived) {
                 bannerText = problemCount === 1
-                    ? 'Noch 1 Schritt, bis shyft bei dir eingerichtet ist'
-                    : `Noch ${problemCount} Schritte, bis shyft bei dir eingerichtet ist`;
+                    ? 'Noch 1 Schritt, bis dein System eingerichtet ist'
+                    : `Noch ${problemCount} Schritte, bis dein System eingerichtet ist`;
             } else {
                 bannerText = problemCount === 1
                     ? '1 Problem erfordert deine Aufmerksamkeit'
@@ -3721,11 +3749,24 @@ function buildElectricityPricePreview(getSurcharge) {
     return {element: box, refresh, scheduleRefresh};
 }
 
+// true, wenn als einziges Geraet das Demo-Geraet gewaehlt ist.
+function isDemoOnlySelection(ids) {
+    return (ids || []).length === 1 && ids[0] === DEMO_INTEGRATION_ID;
+}
+
 let expandHeatingRodSectionOnce = false;
 function renderIntegrationSections() {
     const container = document.getElementById('deviceSections');
     container.innerHTML = '';
     const integrationMappings = configData["integrationMappings"] || {};
+    // Ein Demo-Geraet an der Waermepumpe wuerde mit aktivem Heizstab nur deaktiviert dastehen und liesse sich nicht mehr loeschen -
+    // deshalb wird es dann gleich entfernt (und nach dem Aufbau gespeichert).
+    let removedDemoHeatpump = false;
+    if (isHeatingRodActive() && isDemoSelection(integrationMappings['waermepumpe'] || [])) {
+        integrationMappings['waermepumpe'] = [];
+        configData['integrationMappings'] = integrationMappings;
+        removedDemoHeatpump = true;
+    }
 
     for (const section of INTEGRATION_SECTIONS) {
         const sectionDiv = document.createElement('div');
@@ -3824,6 +3865,17 @@ function renderIntegrationSections() {
 
         function updateBodyVisibility() {
             const hasSelection = currentIntegrationSelections[section.key].length > 0;
+            // Mit eingerichtetem Demo-Geraet bleibt die Kachel immer ausgeklappt (kein Einklappen, kein "Details einblenden").
+            const demoOnly = !sectionDisabled && hasSelection && isDemoOnlySelection(currentIntegrationSelections[section.key]);
+            if (demoOnly) {
+                expanded = true;
+                bodyDiv.style.display = '';
+                picker.style.display = '';
+                toggleButton.classList.remove('collapsed');
+                toggleButton.disabled = true;
+                showDetailsButton.style.display = 'none';
+                return;
+            }
             bodyDiv.style.display = (hasSelection && expanded && !sectionDisabled) ? '' : 'none';
             // Eingeklappt (expanded=false) zeigt NUR die Ueberschriften-Zeile - der Geraete-Dropdown
             // blendet sich mit aus, nicht nur die Sensor-Zuordnungsfelder darunter. Einklappen ist
@@ -3873,6 +3925,7 @@ function renderIntegrationSections() {
 
         container.appendChild(sectionDiv);
     }
+    if (removedDemoHeatpump) autoSave();
 }
 
 function renderNotificationSection() {
@@ -4391,7 +4444,12 @@ function renderSectionBodyContent(bodyDiv, section, entryIds) {
                         ? section.sensors.filter(k => k !== 'sonstiger_verbraucher_switch_entities')
                         : section.sensors;
         if (topSensorKeys.length > 0) {
-            bodyDiv.appendChild(buildMappingTable(topSensorKeys, configData["sensorMappings"] || {}, sectionHelpInformation(section), VALUE_POSTFIX, key => sensorDatalistIds[key], true));
+            // Wechselrichter: Haushalt/Netz/Batterie nehmen weitere Sensoren auf (z.B. SENEC mit getrenntem Bezug/Einspeisung) -
+            // die Zusatz-Zeilen haengen sich unter die jeweilige Einzelzeile und folgen jeder Aenderung des ersten Sensors.
+            const onPowerFieldChange = section.key === 'wechselrichter' ? () => refreshMultiPowerControls(bodyDiv, sensorDatalistIds) : undefined;
+            const mappingTable = buildMappingTable(topSensorKeys, configData["sensorMappings"] || {}, sectionHelpInformation(section), VALUE_POSTFIX, key => sensorDatalistIds[key], true, undefined, onPowerFieldChange);
+            bodyDiv.appendChild(mappingTable);
+            if (section.key === 'wechselrichter') refreshMultiPowerControls(bodyDiv, sensorDatalistIds);
         }
         if (section.key === 'heizstab') {
             bodyDiv.appendChild(buildHeatingRodMaxPowerField());
@@ -8061,6 +8119,156 @@ function buildMultiSensorField(sensorKey, entityPool = allSensorIdOptions) {
     return container;
 }
 
+// ---------------------------------------------------------------------------
+// Mehrere Sensoren je Leistungsfeld (Haushalt/Netz/Batterie der Wechselrichter-Kachel), z.B. SENEC mit getrenntem Netzbezug/
+// Netzeinspeisung bzw. Laden/Entladen. Der erste Sensor bleibt das normale Eingabefeld (sensorMappings[key]), weitere stehen in
+// sensorMappings[key + '_additional'] (Liste). Das Vorzeichen je Sensor (nur Netz und Batterie, nur bei mehreren Sensoren) bestimmt
+// das Backend (Name -> SOC-Verlauf -> Standard, siehe power_sensors.py); hier kann es manuell umgeschaltet werden
+// (configData['powerSensorSigns'][entity_id] = 'plus' | 'minus', fehlt = automatisch).
+// ---------------------------------------------------------------------------
+const MULTI_POWER_KEYS = ['photovoltaic_powerflow_load', 'photovoltaic_powerflow_grid', 'photovoltaic_powerflow_battery'];
+const POWER_SIGN_LABELS = {
+    'photovoltaic_powerflow_grid': {plus: 'Netzbezug (+)', minus: 'Einspeisung (−)'},
+    'photovoltaic_powerflow_battery': {plus: 'Laden (+)', minus: 'Entladen (−)'},
+};
+const POWER_SIGN_SOURCE_LABELS = {manual: 'manuell', name: 'aus dem Namen', detected: 'aus dem Ladestand erkannt', default: 'Standard'};
+
+function additionalSensorIds(key) {
+    const list = ((configData['sensorMappings'] || {})[key + '_additional']);
+    return Array.isArray(list) ? list.filter(Boolean) : [];
+}
+
+function setAdditionalSensorIds(key, ids) {
+    configData['sensorMappings'] = configData['sensorMappings'] || {};
+    configData['sensorMappings'][key + '_additional'] = ids.filter(Boolean);
+}
+
+// Effektives Vorzeichen je Sensor laut Backend: {key: {entity_id: {sign: 1|-1, source}}} - nur fuer Felder mit mehreren Sensoren.
+async function fetchPowerSensorSigns() {
+    try {
+        return await getJson(insideHomeAssistant + '/power-sensor-signs');
+    } catch (err) {
+        console.log(err);
+        return {};
+    }
+}
+
+function buildPowerSignSelect(key, entityId, signInfo, onChange) {
+    const labels = POWER_SIGN_LABELS[key];
+    const select = document.createElement('select');
+    select.className = 'powerSignSelect';
+    select.setAttribute('aria-label', 'Vorzeichen dieses Sensors');
+    const auto = document.createElement('option');
+    auto.value = '';
+    if (signInfo) {
+        auto.textContent = `Automatisch: ${signInfo.sign > 0 ? labels.plus : labels.minus} (${POWER_SIGN_SOURCE_LABELS[signInfo.source] || signInfo.source})`;
+    } else {
+        auto.textContent = 'Automatisch';
+    }
+    select.appendChild(auto);
+    for (const [value, label] of [['plus', labels.plus], ['minus', labels.minus]]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        select.appendChild(option);
+    }
+    select.value = ((configData['powerSensorSigns'] || {})[entityId]) || '';
+    select.addEventListener('change', async () => {
+        const signs = {...(configData['powerSensorSigns'] || {})};
+        if (select.value) signs[entityId] = select.value; else delete signs[entityId];
+        configData['powerSensorSigns'] = signs;
+        await autoSave();
+        if (onChange) onChange();
+    });
+    return select;
+}
+
+// Baut (neu) die Zusatz-Zeilen unter den Eingabefeldern Haushalt/Netz/Batterie der Wechselrichter-Kachel.
+async function refreshMultiPowerControls(bodyDiv, sensorDatalistIds) {
+    const signs = await fetchPowerSensorSigns();
+    for (const key of MULTI_POWER_KEYS) {
+        const input = document.getElementById(key + VALUE_POSTFIX);
+        if (!input) continue;
+        const valueCell = input.closest('td');
+        if (!valueCell) continue;
+        let box = valueCell.querySelector('.multiPowerExtras');
+        if (box) box.remove();
+        box = buildMultiPowerBox(key, input, sensorDatalistIds[key], signs[key] || {}, () => refreshMultiPowerControls(bodyDiv, sensorDatalistIds));
+        valueCell.appendChild(box);
+    }
+}
+
+function buildMultiPowerBox(key, primaryInput, datalistId, signInfoByEntity, rebuild) {
+    const box = document.createElement('div');
+    box.className = 'multiPowerExtras';
+    const hasSign = key in POWER_SIGN_LABELS;
+    let extras = additionalSensorIds(key);
+    const primaryId = extractEntityId(primaryInput.value);
+
+    if (extras.length > 0 && primaryId && hasSign) {
+        const row = document.createElement('div');
+        row.className = 'multiPowerRow';
+        const label = document.createElement('span');
+        label.className = 'multiPowerRowLabel';
+        label.textContent = 'Erster Sensor zählt als';
+        row.appendChild(label);
+        row.appendChild(buildPowerSignSelect(key, primaryId, signInfoByEntity[primaryId], rebuild));
+        box.appendChild(row);
+    }
+
+    function commit(nextIds) {
+        setAdditionalSensorIds(key, nextIds);
+        return autoSave().then(rebuild);
+    }
+
+    extras.forEach((entityId, index) => {
+        const row = document.createElement('div');
+        row.className = 'multiPowerRow';
+        const input = document.createElement('input');
+        input.className = 'sensorInput';
+        input.setAttribute('autocomplete', 'off');
+        input.value = formatEntityDisplay(entityId);
+        input.addEventListener('change', () => {
+            const next = [...extras];
+            next[index] = extractEntityId(input.value);
+            commit(next);
+        });
+        const wrapper = wrapEntityInputWithClear(attachEntityDropdown(input, {datalistId, headerText: 'Home-Assistant-Entität'}), input);
+        wrapper.classList.add('multiPowerInput');
+        row.appendChild(wrapper);
+        if (hasSign) row.appendChild(buildPowerSignSelect(key, entityId, signInfoByEntity[entityId], rebuild));
+        box.appendChild(row);
+    });
+
+    // Weiteren Sensor hinzufuegen: erst ab einem gewaehlten ersten Sensor; leeres Zusatzfeld wird erst mit Auswahl gespeichert.
+    if (primaryId) {
+        const addButton = document.createElement('button');
+        addButton.type = 'button';
+        addButton.className = 'multiPowerAddButton';
+        addButton.textContent = '+ Weiteren Sensor hinzufügen';
+        addButton.addEventListener('click', () => {
+            addButton.hidden = true;
+            const row = document.createElement('div');
+            row.className = 'multiPowerRow';
+            const input = document.createElement('input');
+            input.className = 'sensorInput';
+            input.setAttribute('autocomplete', 'off');
+            input.placeholder = 'Sensor wählen';
+            input.addEventListener('change', () => {
+                const chosen = extractEntityId(input.value);
+                if (chosen) commit([...extras, chosen]); else rebuild();
+            });
+            const wrapper = wrapEntityInputWithClear(attachEntityDropdown(input, {datalistId, headerText: 'Home-Assistant-Entität'}), input);
+            wrapper.classList.add('multiPowerInput');
+            row.appendChild(wrapper);
+            box.insertBefore(row, addButton);
+            input.focus();
+        });
+        box.appendChild(addButton);
+    }
+    return box;
+}
+
 function buildMappingRow(key, value, helpInfo, valuePostfix, datalistId, showLiveValue, toggleChecked, onChange) {
     const row = document.createElement('tr');
     const keyCell = document.createElement('td');
@@ -8936,6 +9144,12 @@ function appendFossilStat(grid, fossil) {
 function buildEinsatzplanCard(einsatzplan, optimizerRunning) {
     const card = document.createElement('div');
     card.className = 'einsatzplanCard';
+    // Demomodus: erfundene Beispielzahlen statt einer Berechnung (siehe is_demo in app.py) - Band + eigener Legendentext.
+    const isDemoPlan = !!einsatzplan.is_demo;
+    if (isDemoPlan) {
+        card.classList.add('einsatzplanCard--demo');
+        card.appendChild(createDemoRibbon('Beispielzahlen – dein erster echter Plan folgt, sobald dein System eingerichtet ist'));
+    }
 
     const title = document.createElement('div');
     title.className = 'einsatzplanTitle';
@@ -8981,6 +9195,11 @@ function buildEinsatzplanCard(einsatzplan, optimizerRunning) {
     legend.className = 'einsatzplanLegend';
     // validated_at: der Plan wurde zuletzt geprueft und "passt noch" (die stuendliche Optimierung wurde deshalb uebersprungen, siehe
     // skip_hourly_optimization_if_plan_fits in app.py) - dann zaehlt dieser Zeitpunkt fuer die Farbe, nicht das Alter der Berechnung.
+    if (isDemoPlan) {
+        legend.appendChild(document.createTextNode(`Demo-Zahlen, ${formatShyftTime(einsatzplan.creation_date)} Uhr. Beispielwerte, kein berechneter Einsatzplan – den erstellt shyft, sobald dein System eingerichtet ist.`));
+        card.appendChild(legend);
+        return card;
+    }
     const validatedAt = einsatzplan.validated_at && einsatzplan.validated_at > einsatzplan.creation_date ? einsatzplan.validated_at : null;
     const ageMs = Date.now() - (validatedAt || einsatzplan.creation_date);
     const timeSpan = document.createElement('span');
@@ -9758,7 +9977,7 @@ function buildLineChart(title, unit, labels, values, options = {}) {
 }
 
 function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hidden: new Set(), toggle: null}) {
-    const {legendSuffix = '', stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null} = options;
+    const {legendSuffix = '', stepped = false, colorBands = null, slopeBands = null, valueScale = 1, minY = null, fixedMin = null, fixedMax = null, decimals = 1, round = false, subtitle = '', presenceForecast = null, blurredLabel = null, secondSeries = null, primaryLabel = null, dashedFromIndex = null, actionHours = null, overlayForecast = null, curveLegend = false, bandPrimary = null, primaryFine = null, axisMax = null, minSpan = null} = options;
     const width = ctx.chartWidth || 600, height = ctx.chartHeight || CHART_SVG_HEIGHT;
     // presenceForecast reserves an extra strip just above the x-axis labels for the
     // Anwesenheitsprognose overlay bar (see below). secondSeries (optionale zweite Kurve mit
@@ -9847,6 +10066,14 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
     let yMin = rawMin - valueRange * 0.1;
     let yMax = rawMax + valueRange * 0.1;
     if (minY !== null) yMin = Math.max(yMin, minY);
+    // minSpan: Mindestspanne der Achse (in Anzeigeeinheiten, z.B. Cent) - bei (fast) konstanten Werten wuerde die Achse sonst
+    // auf ein winziges Fenster (z.B. 36,9 bis 37,1) aufgeblasen, in dem jedes Rauschen wie ein Sprung aussieht.
+    if (minSpan !== null && (yMax - yMin) < minSpan) {
+        const center = (yMax + yMin) / 2;
+        yMin = center - minSpan / 2;
+        yMax = center + minSpan / 2;
+        if (minY !== null) yMin = Math.max(yMin, minY);
+    }
     if (fixedMin !== null) yMin = fixedMin;
     if (fixedMax !== null) yMax = fixedMax;
     if (bandPrimary) {
@@ -9879,7 +10106,10 @@ function buildLineChartImpl(title, unit, labels, values, options = {}, ctx = {hi
         // signed (z.B. Strombezug/Einspeisung): positive UND negative Werte - die Skala schliesst 0 immer ein und geht bei Einspeisung darunter.
         dataMin2 = Math.min(...defined2);
         const rawMin2 = secondSeries.zeroBased ? 0 : (secondSeries.signed ? Math.min(0, ...defined2) : Math.min(...defined2));
-        const rawMax2 = secondSeries.signed ? Math.max(0, ...defined2) : Math.max(...defined2);
+        let rawMax2 = secondSeries.signed ? Math.max(0, ...defined2) : Math.max(...defined2);
+        // minSpan: Mindestspanne der Achse in Einheiten des Werts (z.B. 1 kW) - sonst zieht winziges Rauschen (z.B. -0,002 kW
+        // aus dem Optimierer) auf die volle Diagrammhoehe und die Achse zeigt nur "-0.0".
+        if (secondSeries.minSpan && (rawMax2 - rawMin2) < secondSeries.minSpan) rawMax2 = rawMin2 + secondSeries.minSpan;
         const valueRange2 = (rawMax2 - rawMin2) || 1;
         // absolutePadding (z.B. 0.2 °C beim Innenraum): fester Abstand in Einheiten des Werts statt
         // 10 % der Spanne - bei einer kleinen Spanne (Innentemperatur schwankt nur um Zehntel Grad)
@@ -12659,8 +12889,85 @@ function heatingHintParts(comparison) {
 // Feedback: der 30-Sekunden-Hintergrund-Refresh liess vorher die ganze Seite "neu laden" - jedes
 // Widget blitzte auf, die Scrollposition sprang zurueck). Nur der EINE betroffene Knoten wird
 // ausgetauscht, Reihenfolge/Struktur der uebrigen Elemente bleiben unberuehrt.
+// Dashboard-Widget -> Geraetekacheln (INTEGRATION_SECTIONS), aus denen es seine Daten bezieht. Nur Charts, die eindeutig
+// zu Geraeten gehoeren; gemischte Ansichten (Energiefluss, Kosten, Verbrauch, Einsatzplan) werden nicht markiert.
+const DEMO_CHART_INTEGRATION_KEYS = {
+    pvLeistung: ['wechselrichter'],
+    ladestandHeimspeicher: ['batterie'],
+    ladestandAuto: ['auto'],
+    raumtemperatur: ['raumtemperatur'],
+    warmwasser: ['waermepumpe', 'heizstab'],
+    sonstigesGeraet: ['sonstiger_verbraucher'],
+};
+
+// Demo-Chart: JEDE belegte Kachel des Widgets nutzt nur das Demo-Geraet (mind. eine davon) - sobald ein echtes
+// Geraet beteiligt ist, zeigt der Chart echte Daten und bleibt unmarkiert.
+function isDemoDashboardWidget(key) {
+    const integrationKeys = DEMO_CHART_INTEGRATION_KEYS[key];
+    if (!integrationKeys) return false;
+    const mappings = (typeof configData !== 'undefined' && configData && configData['integrationMappings']) || {};
+    let demoFound = false;
+    for (const integrationKey of integrationKeys) {
+        const ids = mappings[integrationKey] || [];
+        if (ids.length === 0) continue;
+        if (!isDemoSelection(ids)) return false;
+        demoFound = true;
+    }
+    return demoFound;
+}
+
+// Schraeges "Demo"-Band in der oberen rechten Ecke des Diagrammbereichs plus leichte Abdunklung (siehe
+// .dashboardChartContainer--demo in index.html). Das Band blockiert keine Mausereignisse ausser auf dem Schriftzug selbst
+// (Hinweistext); Tooltips, Zoom und "Vergroessern" bleiben bedienbar.
+function applyDemoChartMark(widgetEl, key) {
+    if (!isDemoDashboardWidget(key)) return;
+    const chartContainer = widgetEl.querySelector('.dashboardChartContainer') || widgetEl;
+    chartContainer.classList.add('dashboardChartContainer--demo');
+    chartContainer.appendChild(createDemoRibbon('Demodaten – so sieht es mit einem echten Gerät aus'));
+}
+
+// Das schraege "Demo"-Band selbst (Host-Element braucht position: relative, siehe .dashboardChartContainer / .einsatzplanCard).
+function createDemoRibbon(hint) {
+    const ribbonBox = document.createElement('div');
+    ribbonBox.className = 'demoChartRibbon';
+    const ribbonLabel = document.createElement('span');
+    ribbonLabel.className = 'demoChartRibbonLabel';
+    ribbonLabel.textContent = 'Demo';
+    ribbonLabel.title = hint;
+    ribbonBox.appendChild(ribbonLabel);
+    return ribbonBox;
+}
+
+// Geraete-Charts, die nur erscheinen, wenn mindestens eine der genannten Geraetekacheln (INTEGRATION_SECTIONS) ein Geraet
+// zugeordnet hat - ohne Auto kein "Ladestand Auto" usw. Ein UNVOLLSTAENDIG eingerichtetes Geraet zaehlt als zugeordnet: dann
+// bleibt der Chart sichtbar (die fehlenden Angaben meldet die Statuskarte). Nicht aufgefuehrt: PV-Leistung, Energiefluss,
+// Strompreis, Kosten/Verbrauch - die haengen nicht an einem einzelnen Geraet.
+const DEVICE_CHART_REQUIRES_ANY = {
+    ladestandAuto: ['auto'],
+    ladestandHeimspeicher: ['batterie'],
+    raumtemperatur: ['waermepumpe', 'raumtemperatur'],
+    warmwasser: ['waermepumpe', 'heizstab'],
+    sonstigesGeraet: ['sonstiger_verbraucher'],
+};
+
+function isDeviceChartRequired(key) {
+    const requiredAny = DEVICE_CHART_REQUIRES_ANY[key];
+    if (!requiredAny) return true;
+    // Konfiguration noch nicht geladen (loadConfiguration() und loadDashboard() starten beim ersten Seitenaufruf parallel):
+    // nichts ausblenden, sonst flackerten die Charts weg und wieder herein.
+    const mappings = typeof configData !== 'undefined' && configData ? configData['integrationMappings'] : null;
+    if (!mappings) return true;
+    return requiredAny.some(integrationKey => (mappings[integrationKey] || []).length > 0);
+}
+
 function updateOrAppendDashboardWidget(container, key, newEl) {
+    if (!isDeviceChartRequired(key)) {
+        const stale = container.querySelector(`[data-dashboard-widget-key="${key}"]`);
+        if (stale) stale.remove();
+        return;
+    }
     newEl.dataset.dashboardWidgetKey = key;
+    applyDemoChartMark(newEl, key);
     const existing = container.querySelector(`[data-dashboard-widget-key="${key}"]`);
     if (existing) {
         existing.replaceWith(newEl);
@@ -12836,32 +13143,45 @@ async function loadDashboardImpl() {
         } catch (err) {
             console.log(err);
         }
+        // Demomodus: der Plan stammt aus den statischen Beispieldateien - dessen Netz-Prognose (praktisch 0 kW mit Rauschen) ist
+        // erfunden und wuerde neben den echten Wechselrichter-Werten stehen. Dann nur die gemessene Netz-Linie zeigen (falls vorhanden).
+        let strompreisAccountIsDemo = false;
+        try {
+            strompreisAccountIsDemo = !!(await getJson(insideHomeAssistant + '/account-status')).isDemo;
+        } catch (err) {
+            console.log(err);
+        }
+        // Rauschen unter 0,05 kW (Anzeige: "0.0") als 0 behandeln, damit die Linie nicht zwischen -0,002 und 0 zittert.
+        const GRID_NOISE_KW = 0.05;
+        const denoiseGrid = v => (Number.isFinite(v) && Math.abs(v) < GRID_NOISE_KW ? 0 : v);
+        const gridPlanByHour = strompreisAccountIsDemo ? [] : (data.comparison_opt_grid_import || []);
         const buildStrompreisChart = () => {
             const showUsage = true;  // ob die Netzbezug-Kurve sichtbar ist, steuert die Legende (chartKey 'strompreis')
             let secondSeries = null;
-            if (showUsage && strompreisLabels.length > 0 && (gridFinePoints.length > 0 || (data.comparison_opt_grid_import || []).length > 0)) {
+            if (showUsage && strompreisLabels.length > 0 && (gridFinePoints.length > 0 || gridPlanByHour.length > 0)) {
                 const labelMs = strompreisLabels.map(l => new Date(l).getTime());
                 const lastFineMs = gridFinePoints.length ? gridFinePoints[gridFinePoints.length - 1][0] : -Infinity;
-                const optByMs = new Map((data.comparison_labels || []).map((l, k) => [new Date(l).getTime(), (data.comparison_opt_grid_import || [])[k]]));
+                const optByMs = new Map(strompreisAccountIsDemo ? [] : (data.comparison_labels || []).map((l, k) => [new Date(l).getTime(), denoiseGrid(gridPlanByHour[k])]));
                 // Stundenwerte fuer Tooltip/Skalierung: Ist = Mittel der 5-Minuten-Schritte der Stunde (fuer die
                 // laufende und vergangene Stunden), Prognose = Shyft-Plan fuer die Stunden danach.
                 const slotMs = labelMs.length > 1 ? labelMs[1] - labelMs[0] : 3600000;  // Stunden- oder Viertelstunden-Raster
                 const actual = labelMs.map(ms => {
                     const bins = gridFinePoints.filter(p => p[0] >= ms && p[0] < ms + slotMs);
-                    return bins.length ? bins.reduce((a, p) => a + p[1], 0) / bins.length : null;
+                    return bins.length ? denoiseGrid(bins.reduce((a, p) => a + p[1], 0) / bins.length) : null;
                 });
                 // Der Optimierer-Plan ist stuendlich: im Viertelstunden-Raster gilt der Stundenwert fuer alle vier Viertelstunden.
                 const optAt = ms => optByMs.get(ms - ms % 3600000);
                 const forecast = labelMs.map((ms, k) => (actual[k] === null && ms > lastFineMs && Number.isFinite(optAt(ms)) ? optAt(ms) : null));
                 secondSeries = {
                     label: 'Strombezug/Einspeisung', unit: 'kW', decimals: 1, color: 'var(--color-text-secondary)',
-                    actual, forecast, fine: gridFinePoints.length >= 2 ? gridFinePoints : null, binMs: usageFineBinMs, signed: true,
+                    actual, forecast, fine: gridFinePoints.length >= 2 ? gridFinePoints.map(([t, v]) => [t, denoiseGrid(v)]) : null, binMs: usageFineBinMs, signed: true, minSpan: 1,
                 };
             }
             return buildLineChart('Strompreis', 'Cent/kWh', strompreisLabels, strompreisValues, {
                 chartKey: 'strompreis',
                 curveLegend: true,
                 primaryLabel: 'Strompreis',
+                minSpan: 5,
                 secondSeries,
             subtitle: 'Bezug',
             legendSuffix: spotPriceSource ? ' *)' : '',
