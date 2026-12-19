@@ -12867,8 +12867,53 @@ function heatingHintParts(comparison) {
 // Feedback: der 30-Sekunden-Hintergrund-Refresh liess vorher die ganze Seite "neu laden" - jedes
 // Widget blitzte auf, die Scrollposition sprang zurueck). Nur der EINE betroffene Knoten wird
 // ausgetauscht, Reihenfolge/Struktur der uebrigen Elemente bleiben unberuehrt.
+// Dashboard-Widget -> Geraetekacheln (INTEGRATION_SECTIONS), aus denen es seine Daten bezieht. Nur Charts, die eindeutig
+// zu Geraeten gehoeren; gemischte Ansichten (Energiefluss, Kosten, Verbrauch, Einsatzplan) werden nicht markiert.
+const DEMO_CHART_INTEGRATION_KEYS = {
+    pvLeistung: ['wechselrichter'],
+    ladestandHeimspeicher: ['batterie'],
+    ladestandAuto: ['auto'],
+    raumtemperatur: ['raumtemperatur'],
+    warmwasser: ['waermepumpe', 'heizstab'],
+    sonstigesGeraet: ['sonstiger_verbraucher'],
+};
+
+// Demo-Chart: JEDE belegte Kachel des Widgets nutzt nur das Demo-Geraet (mind. eine davon) - sobald ein echtes
+// Geraet beteiligt ist, zeigt der Chart echte Daten und bleibt unmarkiert.
+function isDemoDashboardWidget(key) {
+    const integrationKeys = DEMO_CHART_INTEGRATION_KEYS[key];
+    if (!integrationKeys) return false;
+    const mappings = (typeof configData !== 'undefined' && configData && configData['integrationMappings']) || {};
+    let demoFound = false;
+    for (const integrationKey of integrationKeys) {
+        const ids = mappings[integrationKey] || [];
+        if (ids.length === 0) continue;
+        if (!isDemoSelection(ids)) return false;
+        demoFound = true;
+    }
+    return demoFound;
+}
+
+// Schraeges "Demo"-Band in der oberen rechten Ecke des Diagrammbereichs plus leichte Abdunklung (siehe
+// .dashboardChartContainer--demo in index.html). Das Band blockiert keine Mausereignisse ausser auf dem Schriftzug selbst
+// (Hinweistext); Tooltips, Zoom und "Vergroessern" bleiben bedienbar.
+function applyDemoChartMark(widgetEl, key) {
+    if (!isDemoDashboardWidget(key)) return;
+    const chartContainer = widgetEl.querySelector('.dashboardChartContainer') || widgetEl;
+    chartContainer.classList.add('dashboardChartContainer--demo');
+    const ribbonBox = document.createElement('div');
+    ribbonBox.className = 'demoChartRibbon';
+    const ribbonLabel = document.createElement('span');
+    ribbonLabel.className = 'demoChartRibbonLabel';
+    ribbonLabel.textContent = 'Demo';
+    ribbonLabel.title = 'Demodaten – so sieht es mit einem echten Gerät aus';
+    ribbonBox.appendChild(ribbonLabel);
+    chartContainer.appendChild(ribbonBox);
+}
+
 function updateOrAppendDashboardWidget(container, key, newEl) {
     newEl.dataset.dashboardWidgetKey = key;
+    applyDemoChartMark(newEl, key);
     const existing = container.querySelector(`[data-dashboard-widget-key="${key}"]`);
     if (existing) {
         existing.replaceWith(newEl);

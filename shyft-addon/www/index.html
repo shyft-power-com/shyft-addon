@@ -2721,6 +2721,41 @@
             pointer-events: none;
         }
 
+        /* Chart eines Demo-Geraets (siehe applyDemoChartMark in app.js): leicht abgedunkelt, aber les- und bedienbar,
+           plus schraeges "Demo"-Band in der oberen rechten Ecke. Steht VOR der "deaktiviert"-Regel, damit deren staerkere
+           Abdunklung bei beidem gewinnt. */
+        .dashboardChartContainer--demo .dashboardChartSvg {
+            opacity: 0.8;
+        }
+        .demoChartRibbon {
+            position: absolute;
+            top: 0;
+            right: 0;
+            width: 78px;
+            height: 78px;
+            overflow: hidden;
+            pointer-events: none;
+            z-index: 2;
+        }
+        .demoChartRibbonLabel {
+            position: absolute;
+            top: 15px;
+            right: -28px;
+            width: 112px;
+            transform: rotate(45deg);
+            text-align: center;
+            padding: 2px 0;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #fff;
+            background: var(--color-accent);
+            opacity: 0.85;
+            pointer-events: auto;
+            cursor: default;
+        }
+
         /* Chart optisch "deaktiviert" darstellen (siehe blurredLabel in buildLineChart), z.B.
            Raumtemperatur-Chart, solange "Heizung aktiviert?" auf Aus steht - Werte bleiben
            technisch vorhanden/im DOM, wirken aber bewusst nicht mehr relevant. */

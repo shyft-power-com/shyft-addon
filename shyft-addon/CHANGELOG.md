@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.0.45.440
+
+* **Dashboard-Charts von Demo-Geräten sind jetzt klar als Demo erkennbar.** Charts, die nur Daten eines Demo-Geräts zeigen (PV-Leistung, Ladestand Heimspeicher, Ladestand Auto, Raumtemperatur, Warmwasser, Sonstiges Gerät), bekommen oben rechts ein schräges „Demo“-Band und sind leicht abgedunkelt. Sie bleiben lesbar und wie gewohnt bedienbar (Tooltips, Zoom, Vergrößern); beim Überfahren des Bands erscheint „Demodaten – so sieht es mit einem echten Gerät aus“. Sobald ein echtes Gerät beteiligt ist, verschwindet die Markierung. Gemischte Ansichten (Energiefluss, Kosten, Verbrauch, Einsatzplan) bleiben unmarkiert.
+
 ## 0.0.45.439
 
 * **Fix: Der Einrichtungs-Hinweis oben auf der Konfigurationsseite erschien doppelt.** Wurde die Statuskarte kurz hintereinander mehrfach neu aufgebaut (z. B. nach dem Laden und dem Speichern einer Einstellung), hängten zwei Durchläufe ihren Inhalt nacheinander an dieselbe Karte an: „Noch N Schritte …“, der Hinweistext und die Liste standen zweimal untereinander. Die Karte wird jetzt erst nach allen Abfragen in einem Zug aufgebaut, und ein veralteter Durchlauf bricht ab.
