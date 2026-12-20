@@ -115,3 +115,41 @@ def test_reserve_charge_decision():
     assert d(True, True, 5, False, 0, 60000, 0) is None
     assert d(True, True, 5, False, 0, ev_tiers.EV_RESERVE_RESTART_MS, 0) == "restart"
     assert d(True, True, 5, True, 0, ev_tiers.EV_RESERVE_RESTART_MS, 0) is None
+
+
+def test_time_preference_applies_only_with_wallbox_and_non_dynamic_tariff():
+    assert ev_tiers.time_preference_applies({}, True)  # ohne Angabe gilt der Festpreis
+    assert ev_tiers.time_preference_applies({"electricityTariffMode": "fixed"}, True)
+    assert ev_tiers.time_preference_applies({"electricityTariffMode": "ht_nt"}, True)
+    assert ev_tiers.time_preference_applies({"electricityTariffMode": "fixed_variable"}, True)
+    assert not ev_tiers.time_preference_applies({"electricityTariffMode": "dynamic"}, True)
+    assert not ev_tiers.time_preference_applies({"electricityTariffMode": "dynamic_variable"}, True)
+    assert not ev_tiers.time_preference_applies({"electricityTariffMode": "fixed"}, False)
+
+
+def test_time_preference_fixed_price_rises_from_now():
+    prices, start = ev_tiers.apply_time_preference([0.30] * 5)
+    assert start == 0
+    assert prices == [0.30, 0.3003, 0.3006, 0.3009, 0.3012]
+
+
+def test_time_preference_starts_now_when_night_tariff_is_active():
+    nt, ht = 0.25, 0.35
+    prices, start = ev_tiers.apply_time_preference([nt, nt, ht, ht, nt, nt])
+    assert start == 0
+    assert prices == [0.25, 0.2503, 0.3506, 0.3509, 0.2512, 0.2515]
+
+
+def test_time_preference_waits_for_next_night_tariff_during_high_tariff():
+    nt, ht = 0.25, 0.35
+    prices, start = ev_tiers.apply_time_preference([ht, ht, nt, nt, ht, nt])
+    assert start == 2
+    # bis zum Beginn der naechsten NT-Phase unveraendert, danach +0,03 ct je Stunde
+    assert prices == [0.35, 0.35, 0.25, 0.2503, 0.3506, 0.2509]
+
+
+def test_time_preference_keeps_order_of_tariff_steps():
+    # Der Aufschlag ueber 72 Stunden bleibt weit unter dem HT/NT-Unterschied und dem Rundlauf-Verlust der Batterie
+    prices, _ = ev_tiers.apply_time_preference([0.25] * 72)
+    assert prices[-1] - prices[0] < 0.025
+    assert ev_tiers.apply_time_preference([]) == ([], 0)

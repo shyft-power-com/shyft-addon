@@ -39,6 +39,38 @@ Q_RESERVE, Q_COMFORT, Q_SAVING, Q_TOP = 0.70, 0.20, 0.10, 0.05
 HISTORY_MIN_HOURS = 14 * 24
 MAX_TIERS = 6                 # Spalten ev_tier_p1..p6 / ev_tier_soc1..soc5 im Optimierer-Input
 
+# Zeitpraeferenz bei Festpreis und HT/NT: Der Optimierer bewertet den Ladestand nur am Ende seines Planungsfensters. Sind alle Stunden
+# (einer Tarifstufe) gleich teuer, ist ihm egal, wann er laedt, und schiebt das Laden an das Fensterende - das mit jedem Lauf weiterwandert,
+# das Auto bleibt dann bei der Notladung (10-12 %) haengen. Ein winziger Aufschlag je Stunde auf spaetere Stunden entscheidet solche
+# Gleichstaende zugunsten der fruehesten guenstigen Stunden. Er liegt ueber den Verlusten des Autos (0,04 % je Stunde = ca. 0,012-0,016 ct/kWh
+# und Stunde bei 30-40 ct), aber weit unter dem Rundlauf-Verlust der Hausbatterie (ca. 5 ct), sodass nichts kuenstlich hin- und hergeladen wird.
+EV_TIME_PREFERENCE_EUR_PER_H = 0.0003                    # 0,03 ct je Stunde
+EV_TIME_PREFERENCE_MODES = ("fixed", "ht_nt", "fixed_variable")  # nicht-dynamische Tarife (bei dynamischem Tarif gibt es die Gleichstaende nicht)
+EV_TIME_PREFERENCE_LEVEL_TOLERANCE = 0.0005              # EUR/kWh: Preise innerhalb dieser Toleranz zum Niedrigsten gelten als Niedertarif
+
+
+def time_preference_applies(config, wallbox_configured):
+    "Zeitpraeferenz nur mit eingerichteter Wallbox und einem Festpreis-/HT-NT-Tarif (siehe EV_TIME_PREFERENCE_MODES)."
+    return bool(wallbox_configured) and (config.get("electricityTariffMode") or "fixed") in EV_TIME_PREFERENCE_MODES
+
+
+def time_preference_start(prices):
+    """Index der ersten Stunde, ab der der Aufschlag waechst: 0, wenn jetzt schon der guenstigste Preis (Niedertarif, bzw. Festpreis) gilt,
+    sonst der Beginn der naechsten Niedertarif-Phase - waehrend des Hochtarifs bleiben die Preise unveraendert."""
+    if not prices:
+        return 0
+    lowest = min(prices) + EV_TIME_PREFERENCE_LEVEL_TOLERANCE
+    for index, price in enumerate(prices):
+        if price <= lowest:
+            return index
+    return 0
+
+
+def apply_time_preference(prices, step=EV_TIME_PREFERENCE_EUR_PER_H):
+    "(Preise mit Aufschlag, Startindex): ab der ersten Niedertarif-Stunde steigt der Preis je Stunde um step (EUR/kWh). Eingabe stuendlich ab der laufenden Stunde."
+    start = time_preference_start(prices)
+    return [round(price + step * max(0, index - start), 5) for index, price in enumerate(prices)], start
+
 
 def charge_rule_from_legacy_soc_normal(value):
     """Bestandsnutzer: bisheriger 'Mindestladestand' ('10 %' ... '80 %') -> Laderegel. Fehlt oder unlesbar: Standard."""
