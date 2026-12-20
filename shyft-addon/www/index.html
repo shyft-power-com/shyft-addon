@@ -3,21 +3,26 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
+        @font-face { font-family: "Poppins"; src: url("assets/fonts/poppins-latin-600-normal.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+        @font-face { font-family: "Poppins"; src: url("assets/fonts/poppins-latin-700-normal.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; }
+        @font-face { font-family: "Open Sans"; src: url("assets/fonts/open-sans-latin-400-normal.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+        @font-face { font-family: "Open Sans"; src: url("assets/fonts/open-sans-latin-600-normal.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+        @font-face { font-family: "Open Sans"; src: url("assets/fonts/open-sans-latin-700-normal.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; }
         :root {
-            --font-heading: -apple-system, "Segoe UI", "Open Sans", Roboto, Helvetica, Arial, sans-serif;
-            --font-body: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            --font-heading: "Poppins", "Open Sans", -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            --font-body: "Open Sans", -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
             --color-bg: #ffffff;
             --color-bg-card: #f6faf9;
             --color-text: #091747;
-            --color-text-secondary: #5b6b8c;
+            --color-text-secondary: #4a5578;
             --color-accent: #2ecc71;
-            --color-accent-contrast: #ffffff;
-            --color-link: #157f43;
+            --color-accent-contrast: #091747;
+            --color-link: #091747;
             --color-border: #e0e6e4;
             --color-input-bg: #ffffff;
             --color-input-border: #d5dbd9;
-            --color-error: #e74c3c;
-            --color-warning: #e67e22;
+            --color-error: #b83226;
+            --color-warning: #9a5200;
             --color-tooltip-bg: #091747;
             --color-tooltip-text: #ffffff;
             --page-padding: 24px;
@@ -347,7 +352,7 @@
             cursor: pointer;
             font-size: 0.9em;
             font-weight: 600;
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .entityDropdownAction:hover {
             background: var(--color-bg-card);
@@ -592,7 +597,7 @@
             margin-top: 2em;
         }
         .autoActionCheckmark {
-            color: var(--color-accent);
+            color: var(--color-link);
             font-weight: 700;
         }
         /* Dezenter Textlink am Ende einer Steuerung ("Volle Individualität: Per Home-Assistant-
@@ -630,7 +635,7 @@
             margin-bottom: 0.6em;
         }
         .autoActionStatus.status-ok {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .autoActionStatus.status-error,
         .autoActionStatus.status-missing {
@@ -668,7 +673,7 @@
             color: var(--color-text);
         }
         .autoActionValue.testSuccess {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .testPopupOverlay {
             position: fixed;
@@ -731,7 +736,7 @@
         }
         .testPopupLine.level-ok .testPopupIcon,
         .testPopupLine.level-ok .testPopupText {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .testPopupLine.level-error .testPopupIcon,
         .testPopupLine.level-error .testPopupText {
@@ -758,7 +763,7 @@
             font-size: 0.9em;
         }
         .testPopupStatus.status-ok {
-            color: var(--color-accent);
+            color: var(--color-link);
             font-weight: 700;
         }
         .testPopupStatus.status-error {
@@ -790,7 +795,7 @@
             font-size: 1.1em;
         }
         .batteryTestStatusIcon.status-ok {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .batteryTestStatusIcon.status-error {
             color: var(--color-error);
@@ -1221,7 +1226,7 @@
             margin-top: -0.3em;
             font-family: var(--font-body);
             font-size: 0.9em;
-            color: var(--color-accent);
+            color: var(--color-link);
             cursor: pointer;
         }
         .sectionShowDetailsButton:hover {
@@ -1599,7 +1604,7 @@
             color: var(--color-error);
         }
         .shyftDaySavings.positive {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .shyftActionCard {
             display: flex;
@@ -1690,7 +1695,7 @@
             border-radius: 999px;
         }
         .shyftActionSavingsPill.positive {
-            color: var(--color-accent);
+            color: var(--color-link);
             background: rgba(46, 204, 113, 0.15);
         }
         .shyftActionSavingsPill.negative {
@@ -1720,7 +1725,7 @@
             display: inline-flex;
             align-items: center;
             justify-content: center;
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .shyftActionIconBolt svg {
             width: 100%;
@@ -1809,7 +1814,7 @@
             display: flex;
             align-items: center;
             gap: 0.6em;
-            color: var(--color-accent);
+            color: var(--color-link);
             border: 1px solid var(--color-accent);
             background: rgba(46, 204, 113, 0.08);
         }
@@ -1852,7 +1857,7 @@
         }
 
         .systemHealthProblemLink {
-            color: var(--color-accent);
+            color: var(--color-link);
             font-weight: 600;
             white-space: nowrap;
         }
@@ -1899,7 +1904,7 @@
             line-height: 1;
         }
         .deviceNavChipIcon.status-ok {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .deviceNavChipIcon.status-error {
             color: var(--color-error);
@@ -2261,7 +2266,7 @@
         }
         .tripPlanButton:hover {
             border-color: var(--color-accent);
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .tripPlanOverlay {
             position: fixed;
@@ -2401,7 +2406,7 @@
             background: var(--color-accent);
             border-radius: 10px;
             padding: 0.45em 0.7em;
-            color: #ffffff;
+            color: var(--color-accent-contrast);
         }
         .einsatzplanStatLabel {
             font-size: 0.8em;
@@ -2447,7 +2452,7 @@
             font-weight: 700;
         }
         .einsatzplanLegendRunning {
-            color: var(--color-accent);
+            color: var(--color-link);
             font-weight: 600;
             animation: einsatzplanLegendPulse 1.6s ease-in-out infinite;
         }
@@ -2554,7 +2559,7 @@
         }
         #pullRefreshIndicator.is-ready,
         #pullRefreshIndicator.is-spinning {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         #pullRefreshIndicator.is-settling {
             transition: transform 0.25s ease, opacity 0.25s ease;
@@ -2586,7 +2591,7 @@
             vertical-align: middle;
         }
         .dashboardChartTitleBadge.positive {
-            color: var(--color-accent);
+            color: var(--color-link);
             background: rgba(46, 204, 113, 0.15);
         }
         /* "deaktiviert" hinter dem Chart-Titel, wenn die Steuerung des zugehoerigen Aktionstyps aus ist
@@ -2843,7 +2848,7 @@
             min-height: 1.2em;
         }
         #saveStatus.status-saved {
-            color: var(--color-accent);
+            color: var(--color-link);
             font-weight: 600;
         }
         #saveStatus.status-error {
@@ -2942,7 +2947,7 @@
             background: rgba(46, 204, 113, 0.08);
         }
         .analyseSavingsPositive {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .analyseSavingsNegative {
             color: var(--color-error);
@@ -2961,7 +2966,7 @@
         }
         /* PV-Prognose vs. Ist: Spalten der Analyse-Tabelle (siehe loadAnalyse in app.js) */
         .analysePvAbove {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .analysePvBelow {
             color: var(--color-error);
@@ -3154,7 +3159,7 @@
             border: none;
             padding: 0;
             font: inherit;
-            color: var(--color-accent);
+            color: var(--color-link);
             text-decoration: underline;
             cursor: pointer;
         }
@@ -3208,7 +3213,7 @@
             align-self: flex-start;
         }
         .assistantSupportResult {
-            color: var(--color-accent);
+            color: var(--color-link);
         }
         .assistantSupportResult--error {
             color: var(--color-error);
