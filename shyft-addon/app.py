@@ -1786,6 +1786,12 @@ def sync_site_data(optimizer_period_override=None, _wait_attempt=1):
         price_base = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         price_arr = compute_price_buy_array(config, price_base, optimizer_period + 24)
         if price_arr:
+            # Zeitpraeferenz (siehe ev_tiers.EV_TIME_PREFERENCE_EUR_PER_H): nur an den Optimierer, nicht in Preis-Chart/Anzeige - bei Festpreis
+            # und HT/NT mit Wallbox, damit das Laden nicht ans Fensterende geschoben wird.
+            if ev_tiers.time_preference_applies(config, _is_ev_wallbox_configured(config)):
+                price_arr, ramp_start = ev_tiers.apply_time_preference(price_arr)
+                print(f"[Shyft] Zeitpraeferenz: +{ev_tiers.EV_TIME_PREFERENCE_EUR_PER_H * 100:.2f} ct je Stunde ab Stunde {ramp_start} "
+                      f"(letzter Preis {price_arr[-1] * 100:.2f} ct)")
             live_values["p_buy_addon"] = ";".join(f"{v:.5f}" for v in price_arr)
             live_values.setdefault("baseTime", price_base.isoformat())
         else:
